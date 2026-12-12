@@ -8,6 +8,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.carrot.deceleration_source import (
   deceleration_source_presentation,
   external_navigation_connected,
+  format_vehicle_navi_junction,
   navigation_status_presentation,
 )
 # from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar # 아이콘에 토크 적용: 토크바 미사용
@@ -19,6 +20,7 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.lib.overlay_cache import OverlayLayer
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.cereal import log
 from openpilot.common.params import Params
@@ -175,6 +177,10 @@ class TurnIntent(Widget):
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._overlay = OverlayLayer(1)
+    self._overlay_state = None
+    self._traffic_light_info = None
+    self._cruise_speed_animation_started = 0.0
     """Initialize the HUD renderer."""
     self._debug_speed_panel = False
     self.is_cruise_set: bool = False
@@ -234,6 +240,10 @@ class HudRenderer(Widget):
 
   def _update_state(self) -> None:
     """Update HUD state based on car state and controls state."""
+    # Expiry/colour changes are evaluated on every UI frame, including reuse.
+    self._traffic_light_info = self._get_traffic_light_info()
+    self._wheel_alpha_filter.update(255 * 0.95)
+    self._wheel_y_filter.update(0)
     sm = ui_state.sm
     if sm.recv_frame["carState"] < ui_state.started_frame:
       self.is_cruise_set = False
@@ -291,6 +301,17 @@ class HudRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
+    state = self._overlay_state
+    key = (state.key if state else None, self._traffic_light_info, self._can_draw_top_icons, self._show_wheel_critical)
+    self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
+                       urgent=state is not None and state.urgent)
+    self._draw_cruise_speed_animation(rect)
+    from openpilot.common.indicator_display import draw as draw_indicator
+    badge_width = min(500, rect.width * .62)
+    draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
+                   badge_width, self._font_display, 26 if rect.width > 1200 else 19)
+
+  def _paint(self, rect: rl.Rectangle) -> None:
 
     # self._torque_bar.render(rect) # 아이콘에 토크 적용: 토크바 미사용
 
@@ -301,21 +322,29 @@ class HudRenderer(Widget):
 
     self._draw_egpu_badge(rect)
 
-    self._draw_cruise_speed_animation(rect)
 
   def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
-    if not (ui_state.usbgpu_present or ui_state.usbgpu_active or
+    if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
+            ui_state.usbgpu_present or ui_state.usbgpu_active or
             ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed):
       return
 
     state = usbgpu_badge_state(ui_state.usbgpu_compiled, ui_state.usbgpu_loading,
                                ui_state.usbgpu_active, ui_state.usbgpu_startup_failed,
                                ui_state.usbgpu_compile_pending)
-    text = "eGPU REBOOT" if state == "compile_pending" else "eGPU"
+    text = "eGPU REBOOT" if state == "compile_pending" else "eGPU ERROR" if state == "error" else "eGPU"
+    if (getattr(ui_state, "usbgpu_delivery_badge", None) and
+        not (ui_state.usbgpu_active or ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed)):
+      text, state = ui_state.usbgpu_delivery_badge
+    if getattr(ui_state, 'jetlink_badge', None) and not ui_state.usbgpu_active:
+      text, state = ui_state.jetlink_badge
+    if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
+      text, state = ui_state.usbgpu_recovery_badge
+    font = gui_app.font(FontWeight.DISPLAY) if not text.isascii() else self._font_semi_bold
     font_size = 22
-    text_size = measure_text_cached(self._font_semi_bold, text, font_size)
+    text_size = measure_text_cached(font, text, font_size)
     pad_x, pad_y = 10, 5
     badge_w = text_size.x + pad_x * 2
     badge = rl.Rectangle(
@@ -335,7 +364,7 @@ class HudRenderer(Widget):
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2, color)
     rl.draw_text_ex(
-      self._font_semi_bold,
+      font,
       text,
       rl.Vector2(badge.x + pad_x, badge.y + pad_y),
       font_size,
@@ -353,12 +382,16 @@ class HudRenderer(Widget):
 
     self._cruise_speed_animation_text = cruise_text
     self._cruise_speed_animation_time = CRUISE_SPEED_ANIMATION_START
+    self._cruise_speed_animation_started = time.monotonic()
 
   def _draw_cruise_speed_animation(self, rect: rl.Rectangle) -> None:
     if self._cruise_speed_animation_time <= 0 or not self._cruise_speed_animation_text:
       return
 
-    self._cruise_speed_animation_time -= CRUISE_SPEED_ANIMATION_STEP
+    elapsed = time.monotonic() - self._cruise_speed_animation_started
+    self._cruise_speed_animation_time = max(0.0, CRUISE_SPEED_ANIMATION_START - CRUISE_SPEED_ANIMATION_STEP * (1.0 + elapsed * 20.0))
+    if elapsed >= 0.5:
+      return
     animation_time = self._cruise_speed_animation_time
     interpolation_time = min(animation_time, CRUISE_SPEED_ANIMATION_MAX)
 
@@ -401,8 +434,6 @@ class HudRenderer(Widget):
     wheel_txt = self._txt_wheel_critical if self._show_wheel_critical else self._txt_wheel
 
     # Always visible (no hide). We keep filters but drive them to stable values.
-    self._wheel_alpha_filter.update(255 * 0.95)
-    self._wheel_y_filter.update(0)
 
     # pos (TOP-left)
     margin_x = 18
@@ -411,7 +442,8 @@ class HudRenderer(Widget):
     pos_y = int(rect.y + margin_y + wheel_txt.height / 2 + self._wheel_y_filter.x)
 
     self._draw_steering_wheel_icon(wheel_txt, pos_x, pos_y)
-    self._draw_wheel_side_info(wheel_txt, pos_x, pos_y)
+    # Reserve the right status column (128px link badge plus an 8px gap).
+    self._draw_wheel_side_info(wheel_txt, pos_x, pos_y, info_right=rect.x + rect.width - 24 - 128 - 8)
 
 
   def _draw_steering_wheel_icon(self, wheel_txt, pos_x: int, pos_y: int) -> None:
@@ -477,7 +509,7 @@ class HudRenderer(Widget):
     return "CPU: --"
 
 
-  def _draw_wheel_side_info(self, wheel_txt, pos_x: int, pos_y: int) -> None:
+  def _draw_wheel_side_info(self, wheel_txt, pos_x: int, pos_y: int, info_right=None) -> None:
     now = datetime.now()
 
     try:
@@ -604,7 +636,7 @@ class HudRenderer(Widget):
     if show_debug_ui == 0:
       return
 
-    info_x = time_block_right + 25
+    info_x = time_block_right + 12
 
     cpu_text = self._get_cpu_temp_text()
 
@@ -621,9 +653,25 @@ class HudRenderer(Widget):
     except Exception:
       road_name = ""
 
-    cpu_size = measure_text_cached(self._font_medium, cpu_text, side_font)
-    sr_size = measure_text_cached(self._font_medium, sr_text, side_font)
-    road_size = measure_text_cached(self._font_medium, road_name, side_font) if road_name else rl.Vector2(0, 0)
+    if info_right is not None:
+      available = info_right - info_x
+      if available < 30:
+        return
+      while side_font > 12 and max(measure_text_cached(self._font_display, text, side_font).x for text in (cpu_text, sr_text)) > available:
+        side_font -= 1
+
+      def fit(text):
+        if measure_text_cached(self._font_display, text, side_font).x <= available:
+          return text
+        while text and measure_text_cached(self._font_display, text + '…', side_font).x > available:
+          text = text[:-1]
+        return text + '…' if text else ''
+
+      cpu_text, sr_text, road_name = (fit(text) for text in (cpu_text, sr_text, road_name))
+
+    cpu_size = measure_text_cached(self._font_display, cpu_text, side_font)
+    sr_size = measure_text_cached(self._font_display, sr_text, side_font)
+    road_size = measure_text_cached(self._font_display, road_name, side_font) if road_name else rl.Vector2(0, 0)
 
     line_gap = max(4, int(side_font * 0.15))
 
@@ -778,6 +826,11 @@ class HudRenderer(Widget):
       set_x = int(panel_x + panel_w * 0.76 - set_size.x * 0.5)
       set_y = int(panel_y + panel_h * 0.33 - set_size.y * 0.5)
       draw_text_ui_style(set_text, set_x, set_y, set_font, set_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+      # Curve-family values (vNAVI curve/ramp, vision vturn) always occupy the right-hand curve slot so the number does
+      # not hop between the override slot and the preview slot as the deciding source changes.
+      ov_is_curve = ov.active and ov.label in ("curve", "ramp", "vturn")
+      set_text = set_label_text = ""
+      set_color = rl.Color(0, 255, 0, 230)
       if ov.active:
         set_speed = ov.speed_kph
         if not ui_state.is_metric:
@@ -801,6 +854,7 @@ class HudRenderer(Widget):
           set_color = rl.Color(255, 165, 0, 230)
           set_label_text = "vturn"
 
+      if ov.active and not ov_is_curve:
         set_font = 40
         set_size = measure_text_cached(self._font_display, set_text, set_font)
         set_x = int(panel_x + panel_w * 0.90 - set_size.x * 0.5 + 50)
@@ -811,6 +865,47 @@ class HudRenderer(Widget):
         set_x = int(panel_x + panel_w * 0.90 - set_size.x * 0.5 + 50)
         set_y = int(panel_y + panel_h * 0.10 - set_size.y * 0.5 - 20)
         draw_text_ui_style(set_label_text, set_x, set_y, set_font, set_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+
+      try:
+        cm = ui_state.sm["carrotMan"]
+        curve_speed = float(getattr(cm, "vehicleNaviCurveCurrentSpeed", 0.0))
+        curve_is_ramp = bool(getattr(cm, "vehicleNaviCurveIsRamp", False))
+        junction_badge = format_vehicle_navi_junction(
+          int(getattr(cm, "vehicleNaviJunctionType", 0) or 0),
+          int(getattr(cm, "vehicleNaviJunctionSide", 0) or 0),
+          float(getattr(cm, "vehicleNaviJunctionDistance", 0) or 0),
+        )
+      except Exception:
+        curve_speed = 0.0
+        curve_is_ramp = False
+        junction_badge = ""
+
+      navi_lavender = rl.Color(199, 125, 255, 230)
+      curve_slot = None
+      if ov_is_curve:
+        curve_slot = (set_text, set_label_text, set_color)
+      elif 0.0 < curve_speed < 250.0:
+        disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
+        curve_slot = (str(int(round(disp_curve))), "ramp" if curve_is_ramp else "curve", navi_lavender)
+      if curve_slot is not None:
+        curve_text, curve_label, curve_color = curve_slot
+        c_font = 34
+        c_size = measure_text_cached(self._font_display, curve_text, c_font)
+        cx = int(panel_x + panel_w * 0.90 - c_size.x * 0.5 + 125)
+        cy = int(panel_y + panel_h * 0.25 - c_size.y * 0.5)
+        draw_text_ui_style(curve_text, cx, cy, c_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+        cl_font = 24
+        cl_size = measure_text_cached(self._font_display, curve_label, cl_font)
+        clx = int(panel_x + panel_w * 0.90 - cl_size.x * 0.5 + 125)
+        cly = int(panel_y + panel_h * 0.10 - cl_size.y * 0.5 - 20)
+        draw_text_ui_style(curve_label, clx, cly, cl_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+
+      if junction_badge:
+        j_font = 22
+        j_size = measure_text_cached(self._font_display, junction_badge, j_font)
+        jx = int(panel_x + panel_w * 0.90 - j_size.x * 0.5 + 50)
+        jy = int(panel_y - 38)
+        draw_text_ui_style(junction_badge, jx, jy, j_font, navi_lavender, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
 
     # ----- cruise gap (small circle + number, bottom-mid-right) -----
     gap = self._get_cruise_gap()
@@ -936,6 +1031,9 @@ class HudRenderer(Widget):
 
 
   def _get_traffic_light_info(self):
+    from openpilot.selfdrive.ui.signal_status import signal_detection_paused
+    if signal_detection_paused(ui_state.sm):
+      return {"lamp": "paused", "remain": 0}
     # debug demo
     if self._debug_traffic_light:
       demo_list = [
@@ -1003,9 +1101,14 @@ class HudRenderer(Widget):
     draw_text_ui_style(txt, cx, cy, font_size, color, font=self._font_display, border_width=1.0, shadow_offset=8.0, align="center", y_offset=0.0)
 
   def _draw_traffic_light_info(self, pos_x: int, pos_y: int) -> bool:
-    info = self._get_traffic_light_info()
+    info = self._traffic_light_info
     if not info:
       return False
+
+    if info["lamp"] == "paused":
+      from openpilot.selfdrive.ui.signal_status import draw_signal_pause
+      draw_signal_pause(pos_x + 24, pos_y, 24)
+      return True
 
     lamp = info["lamp"]
     remain = str(info["remain"])

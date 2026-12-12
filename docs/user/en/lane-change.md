@@ -1,11 +1,84 @@
 # Understanding Lane Changes
 
+Open **General ATC** and **Stock Navi ATC** from **ATC · Auto Turn** on the first settings screen. Ordinary lane-change torque, delay, lane-line and BSD settings remain under **Driving → Steering → Lane Change**. Moving the menus does not change saved values or defaults.
+
+ATC can use Mapbox routes and turn instructions together with Waze speed limits and camera alerts. A connected Carrot navigator takes priority for speed and route guidance, even when its route is empty. If Mapbox instructions become unavailable, their ATC turn guidance is cleared while Waze speed information remains available.
+
 [한국어](../ko/lane-change.md)
 
 [View the Wiki guide](https://github.com/ajouatom/openpilot/wiki/Guide-Lane-Change)
 
 > [!IMPORTANT]
 > A turn signal tells other road users what you intend to do, but it is also a **lane-change request** to openpilot. Check the mirrors and blind spot and select a safe gap before signaling. If you signal first and check later, the maneuver may begin immediately depending on your settings.
+
+## Manual lane-change indicator (trial)
+
+Cruise CANCEL stops automatic indicator requests and releases an automatic hold. Parking maneuvers no longer trigger an indication until SET/RES or +/− clears the cruise cancel state. The stock lever and explicit Bluetooth indicator buttons remain available.
+
+A valid explicit Bluetooth indicator tap enters ordinary lane-change admission once its matching physical lamp is on. Starting requires at least 30 km/h, active lateral control and the existing lane, blind-spot and steering-confirmation conditions. Model observation and automatic manual-turn indications do not become lane-change requests. Residual flashes after the request ends or the remote disconnects cannot start a new lane change.
+
+With Panda/SPAS, a BT tap normally ends after three observed lamp on/off cycles. A same-direction lane change started by that request keeps its indicator through starting and finishing; an early completion still finishes three flashes. Lever input, invalid inputs and remote disconnection take priority; losing lateral control, cancellation or opposite steering during the change ends the output immediately. Missing or stuck lamp phase is bounded to four seconds, and a continuing lane-change state to fifteen seconds. Extending indication does not create a new lane-change request.
+
+`ManualLaneChangeIndicator` is a separate option, OFF by default, for protocol-matched USB2CAN, BLE or Panda/SPAS outputs and AutoBlinkerControl 1 or 2. At 5km/h or above, same-direction steering is confirmed for 0.15s. Release or brief countersteer does not erase continued boundary approach: recent intent is retained for up to 1.5s. Approach stopping for over 0.3s, retreat exceeding 0.15m for 0.15s or a four-second episode limit cancels tracking. Left marking classification and right road-edge clearance do not restrict manual indication.
+
+This feature's lamp feedback does not request an automatic lane change or turn. The driver steers the maneuver. Detection works during ATC preparation, but an executing automatic lane change or another indicator request takes precedence. Episode admission requires target-line confidence of at least 10% within the preceding second; continuous geometry/intent tracking lasts at most four seconds. Inconsistent boundary jumps and invalid inputs block new requests. A request then tracks completion or return for at most 12 seconds. Except for the short-attempt recovery described below, another request requires at least three seconds since the previous hold ended, one continuous second with the lamps off, and fresh driver steering/boundary approach conditions. It does not repeat automatically every three seconds. Owned lamp feedback and synthesized lever counts remain excluded from automatic steering for at least 12 seconds after the latest hold and until extinction is confirmed. A quick opposite request preserves protection for the previous direction too.
+
+Switching OFF may leave an already requested OEM one-touch sequence flashing; its steering-request exclusion remains until extinction is confirmed. Physical lamps and real manual-crossing detection rates have not yet been validated. This option does not assess lane-change safety or replace use of the turn-signal lever.
+
+
+Measured boundary approach projects 0.3 seconds ahead to request indication earlier. The centre-to-boundary distance threshold advances from 0.9m to at most 1.2m; at least 0.15m of actual approach, driver intent and consistent movement of both boundaries remain required.
+
+Manual/model indication distinguishes its short one-touch echo only with matching request time, direction and stalk counters. Opposite input, a latched lever or receiver-detected driver intervention cancels. Lamp feedback preceding the completed-send response is remembered briefly; holding still requires the matching response. Same-direction physical input during the brief transmission interval cannot be uniquely distinguished from these fields alone.
+
+
+Boundary retreat must persist for 0.15s to cancel tracking, and new indications pause during retreat. Recent steering intent and paired boundary movement with consistent lane width permit bounded position changes during approach.
+
+With a continuous target boundary and recent driver intent, a brief jump of the opposite boundary can wait up to 0.15s for valid samples. New indication pauses during the gap and requires consistent movement of both boundaries afterward.
+
+An invalid lane width pauses new approach admission. An established approach can continue when valid geometry returns within 0.15s of its last valid sample. Lane admission for a manual crossing is decided by the detector. The output stage checks request freshness, vehicle state and driver cancellation.
+
+During an existing manual indication, a boundary observed within 0.5m in the last 0.25s can bridge up to 0.25s of retreat. A confirmed paired lane reassignment on Panda/SPAS uses the existing two-second minimum from first submission, with rearm measured from the confirmed crossing. Opposite driver steering, stalk intervention and invalid inputs still cancel immediately. When an uncertain target boundary retreats but the opposite boundary and driver steering support continued approach, stable lane geometry must return within three seconds. Opposite driver steering and invalid inputs still cancel.
+
+Manual lane-change indication no longer excludes OEM left marking colours or centre-line classifications, or right road-edge clearance. The 5km/h minimum, driver intent, measured boundary approach, valid lane width, continuity and recent target-line confidence remain required. It never requests automatic steering. After a boundary attempt ends within two seconds, an independently confirmed same-side manual turn can create a new request; a fresh opposite boundary approach can rearm after one continuous dark second. Driver lever, opposite lamps, invalid inputs and cancellation retain priority; steering-feedback isolation remains. Centre-line approaches and movements beyond the road can also indicate.
+
+## Manual turn indicator (trial)
+
+`ManualTurnIndicator` is a separate option under Vehicle & Hardware > Indicator Control > Automatic Indication, OFF by default. It supports a protocol-matched USB2CAN, BLE or Panda/SPAS adapter and `AutoBlinkerControl=1·2`. Driver observation operates independently of ATC, navigation and lateral-control activation. Its lamp feedback receives automatic-steering request isolation.
+
+After a boundary indication ends within two seconds through return or lane reassignment, a same-direction manual turn can be independently confirmed. Same-direction steering at that end and fresh turn angle-growth and yaw conditions within three seconds at 10km/h or above are required. Driver lever, cancellation and invalid inputs block recovery.
+
+Admission uses 5–60km/h, 0.15s of same-direction driver torque and up to 0.8s of remembered intent. The wheel must reach 42 degrees and increase by at least 22 degrees from intent onset. Same-direction vehicle rotation must reach 3 degrees/s and accumulate 1.5 degrees, followed by 0.10s confirmation. Each intent is tracked for at most four seconds. Recognized curved lane geometry agreeing with measured rotation suppresses admission.
+
+After a request, moving wheel return within ±15 degrees and rotation at most 3 degrees/s for 0.3s completes the indication. Opposite driver torque with the wheel crossing zero cancels it. A stop retains the hold, with a total 30s limit. Disabling the option, stale inputs, physical stalk intervention, opposite lamps or an executing lane change also ends the request. A subsequent manual turn requires two seconds since the previous automatic indication last renewed its hold and one second with both lamps continuously off. The intervals run concurrently. After opposite steering ends a manual turn, the next opposite turn can retain recent steering evidence at 10km/h or above. Only the last 0.25s before rearm bridges the angle reference; the existing two-second wait, one continuous dark second and current same-direction steering remain required. Retained intent expires after three seconds without resetting ordinary fresh-steering detection.
+
+The comma display labels the source as a manual driver turn. Existing USB HUD bundles receive the compatible driver-boundary category with the turning reason. Parking aisles, ramps and parking entry can also trigger. Unmarked bends and evasive movements can produce false indications. Recorded-input replay and physical lamp validation require separate evaluation. Apply with Git Pull and a full comma restart. Physical vehicle validation remains pending.
+
+When same-direction manual-turn conditions are met during a manual lane indication, the existing request continues under turn completion tracking.
+
+Lane-position jumps at junctions do not reset manual turns established through driver torque, increasing steering angle and measured rotation. An owned indication survives small negative speed-estimator noise around zero while standstill is confirmed in Drive.
+
+If a turn was confirmed while rearm blocked indication and the wheel reached its peak, continuing same-direction driver torque and yaw can bridge up to 0.3s and 5 degrees of unwind from that peak. Existing rearm waits remain; renewed angle growth after admission uses ordinary detection. Released or opposite torque and a road-curve classification clear this peak memory.
+
+## Model indication (trial)
+
+`ModelDesireIndicator` and `ModelPathIndicator` are separate default-off options for protocol-matched USB2CAN, BLE or Panda/SPAS outputs and `AutoBlinkerControl=1` or `2`. Initiation requires active lateral control. Their lamp feedback is not reused as a new automatic steering request. At 30 km/h or above, the two nearest model forecasts can also trigger an indication when both predict the same lane change with at least 65% probability and both measured lane boundaries show the vehicle approaching that side. A forecast alone does not light the indicator or request steering. After forecast-based initiation, widening lane lines at a fork do not end the hold while the model and measured motion still indicate the same direction. Fading or opposite intent ends the fork hold; cruise CANCEL releases it immediately.
+
+- Model desire: repeatedly confirms a turn/lane-change probability of at least 50%, dominant over straight and opposite predictions. Turns require 10km/h; lane changes require 30km/h.
+- Model path: at 30km/h or above, compares the 1–3 second prediction with curved boundaries at identical forward positions. Requires target-line confidence of at least 10%, continued crossing, agreeing control curvature and at least four observations spanning 0.2 seconds within 0.4 seconds. Boundary jumps, left centre lines and nearby right road edges block initiation.
+
+Same-direction origins share a continuing signal. Alignment after crossing, return before crossing, driver intervention, invalid inputs or a bounded timeout ends the hold request. Ending a request does not guarantee immediate extinction of OEM one-touch flashing. Recorded-input replay is not physical lamp or road validation.
+
+Model-turn indication also requires at least 15 degrees of same-direction steering and 3 degrees/s of measured rotation. While moving, a turn probability below 30% and wheel return within ±10 degrees for 0.4s end the hold.
+
+Initiation from current lane-change probability also requires both measured boundaries to move at least 0.15m toward that crossing over 0.30–0.55s, with the target boundary within 1.5m. This suppresses indications from small line fluctuations and lingering model probability.
+
+## TBT turn indication
+
+The distance recorded at audioTurn and subsequent wheel-speed integration track through 30m past the turn. Once selected-side steering has exceeded 30 degrees and measured heading has rotated at least 20 degrees, returning the wheel within ±20 degrees while moving at least 1km/h ends the hold immediately, regardless of remaining distance. A straight wheel during approach or a pre-turn stop does not complete a turn. Distance remains a fallback, allowing at most another 30m during continued turning and a 300-second overall limit.
+
+A fresh audioTurn cue for a nearby next turn is handed over when the current turn completes. Same-direction continuation keeps the existing request without another tap; an opposite turn switches after completion. Ending the hold request does not guarantee immediate extinction of the OEM lamp.
+
+After steering at least 30 degrees toward the selected turn, opposite driver torque taking the wheel across zero into the opposite direction immediately cancels it. A left turn cancels at a negative angle and a right turn at a positive angle. Navigation cancellation/off-route status, invalid vehicle inputs and interrupted distance tracking cancel the hold request.
 
 ## The key point
 
@@ -16,6 +89,18 @@ g4Pilot mainly decides **when to send the lane-change request to the model**, no
 These gates are aids, not a replacement for the driver's safety judgment. openpilot does not use a rear-facing camera feed to observe traffic behind the vehicle, and BSD and side-object coverage vary by vehicle, installation, and conditions. The driver is always responsible for judging the distance and closing speed of traffic behind in the target lane.
 
 ## Who decides what?
+
+The `AutoTurnControlRightLaneChange` distance under ATC details defaults to 0m (off), with 50m steps up to 2000m. Fresh navigation explicitly identifying a motorway/expressway uses the selected distance; other roads, unknown road class or expired information use the smaller of the setting and 500m. Selecting 2000m therefore gives 500m on local roads and 2000m on highways. Lane count alone does not identify a highway, and existing stored values are preserved. The former ON setting migrates to 250m at restart and OFF stays at 0m. It adds to `AutoTurnControl=1` or `2`. It is a TBT right-indicator trigger for the protocol-matched USB2CAN, BLE or Panda/SPAS setup. It checks **10km/h or above AND within the configured distance of the right turn or right fork**, until the turn desire starts. Select 250m for the former distance or 300–400m to check conditions earlier. It requires `AutoBlinkerControl=2`, `LaneChangeNeedTorque=0`, active lateral control, a speed of at least 10km/h, a detected right lane and the existing right-side availability check. The additional rear gate uses fresh OEM BSD warnings only; corner distances and the former 20 m threshold are not used. Every front target in the right destination lane must be at least 5 m away now and satisfy `distance + relative speed × 3 seconds >= 5 m`. The full right-target list includes close objects omitted from the representative lead. Stale or faulty radar/BSD input blocks initiation. No detection or a constant-speed projection guarantees a safe gap; existing side-object admission remains in force.
+
+After one second of qualifying conditions, the existing physical-indicator path requests the right lamp. Native Kick passes the physical lamp of an admitted ATC request started at or above 30km/h to ordinary lane-change admission. Manual/model display-only signals and remaining flashes after cancellation stay excluded from automatic steering. The existing four-second start wait and 15-second total request limit remain. Driver intervention, BSD, front-gap, lane or input failures still cancel waiting immediately, so no minimum flash count is guaranteed. Signals started below 30km/h remain indication-only until they end. Feedback from starts at or above 30km/h enters the unchanged ordinary lane-change logic; no separate lane-change command is sent. A repeat requires observed completion, lamps off, two seconds of waiting and a fresh condition check. Steering before a request restarts the one-second confirmation. After a request, steering/manual intervention, lost inputs or a failed start cancels repetition in the current TBT window. Manual/remote admission is unchanged. Existing ATC turns/lane changes remain available. The add-on is inactive in mode 0 (off) and 3 (speed only). On restart, the retired mode 4 migrates to mode 1 with the add-on enabled, without newly enabling speed control. Desktop tests are not physical lamp or road acceptance.
+
+The right-turn distance add-on supplies a physical right-indicator request during preparation. The following dashed-line recheck applies when navigation is executing a right ATC lane/fork request; it is separate from the preparation add-on cancellation policy.
+
+While a right ATC lane change is waiting, white/blue ordinary dashed lines and composite markings whose crossing side is dashed, available space, nearby vehicles and BSD are continuously rechecked. With valid lane-type, vehicle, navigation and radar inputs, conditions held for about 0.2 seconds allow entry without steering torque when `LaneChangeNeedTorque=0`. This includes yellow-dashed to white-dashed transitions and clearance after an obstruction. Each subsequent lane requires the previous boundary crossing and maneuver end to be observed, followed by a fresh condition check. An unconfirmed crossing does not permit another automatic lane change.
+
+This automatic recheck retains torque confirmation with `LaneChangeNeedTorque=1`, manual confirmation for left ATC, and repeat confirmation for driver-operated blinkers. It requires valid rear BSD inputs with no warning even when BSD-ignore is selected, plus the current/projected three-second 5m front-gap check over the entire right-target list. Vehicles without lane-type or BSD inputs do not use this dashed-line recheck.
+
+The lane-change announcement plays once when an ATC lane change actually starts, including each subsequent lane, instead of at the navigation preparation transition. Navigation countdown waits for the sentence to finish once; vehicle alerts, including urgent warnings, can still interrupt immediately. This announcement does not play for a lane change initiated by the driver's ordinary turn signal, even when navigation points in the same direction.
 
 | Participant | Responsibility | Not responsible for |
 |---|---|---|
@@ -65,26 +150,31 @@ Vehicle BSD is an assistive signal. It cannot cover every fast-closing vehicle, 
 
 ### `ShareData` — ONNX lane and BSD detection
 
-Enable **Carrot Web → Settings → Driving → Steering → ONNX Lane & BSD → ONNX Lane and BSD Detection**. It defaults to off; an existing saved enabled value is preserved.
+Enable **Carrot Web → Settings → Driving → Steering → ONNX Lane & BSD → ONNX Lane and BSD Detection**. This setting runs the lane-type ONNX. Camera BSD has a separate `OnnxBsdEnabled` switch in the detail screen and defaults to off; an existing saved `ShareData` value is preserved. The service starts after onroad initialization and model/CAN/Panda readiness have settled for 0.5 seconds. Engaging cruise is not required. It stops offroad and waits again at the next onroad start.
 
-- **On:** the comma device computes lane types and camera BSD. Inference does not run on the phone. Solid/dashed classification runs continuously. BSD checks only the requested lane-change side at 30–120 km/h when that lane is at least 3 m wide.
+- **`ShareData` on:** the comma device continues lane-type classification. Inference does not run on the phone.
+- **`OnnxBsdEnabled` on:** the wide-camera BSD ONNX runs in addition to lane classification. It alternates across configured sides whose model-estimated lane width is at least 2 m; speed and lane-change direction do not gate detection.
+- **`OnnxBsdEnabled` off:** the BSD ONNX network is unloaded, so BSD inference and use of its result stop while lane classification continues. The visual service and camera subscription remain for lane detection and snapshots. Vehicle-provided BSD is unaffected.
 - **Off:** the vision service stops. Its last results expire after their validity period; vehicle-provided lane information and BSD remain available. The setting and mici status display update within a few seconds.
 
 The detail screen exposes these persistent device settings:
 
 | Setting | Range · default | Effect |
 |---|---:|---|
-| Lane confidence `OnnxLaneThreshold` | 5–100% · 25% | Accept lane classifications at or above this confidence |
+| Vision BSD `OnnxBsdEnabled` | On/off · off | Independently enables wide-camera ONNX BSD inference |
+| Lane confidence `OnnxLaneThreshold` | 0–100% · 25% | Accept lane classifications at or above this confidence |
 | Lane interval `OnnxLaneIntervalMs` | 50–2000ms · 400ms | Shorter intervals update more often but may increase device load |
-| BSD confidence `OnnxBsdThreshold` | 25–100% · 45% | Treat objects at or above this confidence as detected |
-| BSD hold time `OnnxBsdSmoothingMs` | 100–500ms · 200ms | Hold brief detection gaps to reduce indicator flicker |
+| BSD confidence `OnnxBsdThreshold` | 0–100% · 94% | Activate camera BSD when the near-vehicle class reaches this confidence |
+| BSD hold time `OnnxBsdSmoothingMs` | 100–500ms · 200ms | Smooth confidence; once active, BSD clears 15 percentage points below the activation threshold |
 | BSD interval `OnnxBsdIntervalMs` | 50–1000ms · 250ms | Shorter intervals check more often but may increase device load |
 
 The ONNX detail screen keeps the feature toggle at the top and shows the wide-camera BSD detection-area editor in a separate card directly below it. Runtime state, lane/BSD tuning, and diagnostics open from the simple **Expand/Collapse advanced settings** text at the editor's lower right and are collapsed by default. The routine camera-waiting state is not shown beside that text. Select left or right above the image, then choose a point from the basic rectangular picker at the image's upper left, where entries use `1(L)` and `1(R)`, or tap its numbered label directly. Tap the selected point again or briefly tap an empty position to clear the selection; dragging anywhere in the editor while a point is selected moves only that point. Zoom, viewport panning, and whole-area dragging are omitted so they cannot compete with point movement. When no point is selected, a short tap on an empty position adds a new point without a separate mode. The selection state takes priority in the lower-left image status. Each newly received camera JPEG replaces the single last-frame copy in browser cache and current-session memory. If a new frame is unavailable, the editor shows that last frame, then a more strongly dimmed default road example when no cached frame exists. The example keeps the earlier compact editor height and fills the entire editor with the road graphic without an empty upper band. The point picker and real-image reminder overlay the detection graphic, while points, labels, and area lines remain on a separate crisp layer above the dim background. The example cannot be used to save an area. Saving is allowed only after receiving a real image in the current session; otherwise the editor asks the user to refresh the real image and set the area again. The invisible touch target remains generous. Use **Refresh image**, **Undo point**, **Reset points**, and **Save area** for the primary workflow. The two equal-width **View road camera** and **View wide camera** buttons directly below those actions open their images in pop-up dialogs. Mounting position and vehicle geometry affect the detection area; adjust it while parked and treat the result only as driver assistance.
 
-The mici VISION card shows left/right lane types and the latest processing time. BSD distinguishes standby, no detection on the evaluated side, and detection. The card and warning indicators remain visible with the camera hidden. Amber BSD warnings combine vehicle BSD and ONNX detections.
+The mici VISION card shows left/right lane types and the latest processing time. When `OnnxBsdEnabled` is off, the BSD ONNX network is unloaded and camera BSD is in standby; lane detection and vehicle-provided BSD remain available. The visual service and wide-camera subscription remain active for lane detection and snapshots. When enabled, BSD distinguishes standby, no detection on the evaluated side, and detection. The card and warning indicators remain visible with the camera hidden. A BSD wall is amber for vehicle/OEM-only detection, blue for vision-only detection, and light red when both sources detect that side. Left and right are colored independently.
 
 OpenCV is included with the update and installed automatically during normal device startup. No separate pip command or internet connection while driving is required. Standby means BSD is not being evaluated; no detection does not guarantee that the entire blind spot is clear.
+
+The BSD classifier preserves the annotated area's aspect ratio by padding it to a square input. Its three outputs distinguish no nearby vehicle, a blind-spot threat, and a distant/rear vehicle; only the blind-spot-threat class activates camera BSD.
 
 ### `LaneLineCheck` — lane-marking handling
 
@@ -95,6 +185,16 @@ OpenCV is included with the update and installed automatically during normal dev
 | `2` | Judge using marking types, but allow driver steering torque to override a solid-line block |
 
 The camera or vehicle can misclassify markings, and value `2` does not make crossing a solid line safe or legal. The driver must verify road markings and applicable traffic rules.
+
+### Turn-signal lever (Hyundai CAN-FD)
+
+Hyundai CAN-FD cars also read the lever itself (`0x3C1`), separate from the lamp: every press is counted and the lever position (released, one-touch, latched) is known, so a press made while the lamp is already flashing is seen.
+
+Panda/SPAS also supports the ECAN 0x417 (8-byte) lever input identified in Carnival logs. It selects one observed lever protocol at startup, preferring 0x3C1 when both are present. The selected input must have a valid checksum, fresh reception and an established neutral state; lamp status 0x413 is not a substitute for driver input. Restart after updating and verify physical indication on the vehicle.
+
+- A press after the car centre has crossed the line during a lane change (from the model lane lines) asks for the next change; a press before the crossing is ignored, so it never crosses two lanes at once. Without a detected crossing only a press in the finishing phase counts. The queued request keeps the turn signal on until the next change starts, which needs no steering torque but still passes the existing lane-line and BSD checks; if it stays blocked it is dropped after 5 flashes (about 4 s).
+- `BlinkerLatchedTurn` (km/h, `0` = off): at or below the set speed a one-touch press, then latching the lever after the lamp has lit, gone dark and lit again (about 0.8 s), is a left/right turn; a plain latch or a one-touch press is a lane change (a latch can hold the signal for the next lane); no lane change starts while the lever is still in the one-touch position (a latch passes through it for about 0.1 s). Above the set speed a latched lever is a lane change only. While the turn model is active, however it was started (lever or automatic turn), the cluster background flashes red, the same display as a held paddle.
+- `LaneChangeLeverWait` (default off): when a one-touch lane change is not approved at once (BSD, side vehicle, lane lines: the existing checks), the turn signal is held and the request waits for 5 flashes (about 4 s) from the press. If it clears in time the change starts; otherwise the request is dropped and the remaining flashes do not start it. A latched lever keeps waiting as before.
 
 ## What these settings do not change
 
@@ -125,3 +225,26 @@ Separate two questions:
 With immediate-entry settings, the sequence “signal first, then check behind” is especially dangerous. The system can chiefly control when entry is permitted; the driver must select the moment that is actually safe.
 
 Related: [Understanding Settings](settings.md) · [Cruise and Following Gap](cruise-gap.md)
+
+With this option enabled on supported vehicles, a separate observer logs `manualBoundaryObservation` at most once per second to compare manual boundary-approach detection. It briefly remembers driver steering and records approach, hypothetical indication, retreat and tracking failures; it never requests lamps or steering. Observer predictions do not replace the actual indication gates. Clearance uses a provisional 0.9 m half-width, not measured tire contact or confirmed lane-change intent.
+
+### ATC turn indication and straight-through cancellation
+
+ATC indication starts at audioTurn and persists through stops. A fresh cue can start at a full stop in Drive when lateral permission remains valid and steering is fault-free. After the receiver confirms send completion, both lamps staying off for 1.5 seconds permits one recovery attempt per turn, including an initially unlit request. Driver cancellation, communication failure or an unconfirmed send forbids retry. A fresh opposite-turn cue waits at most three seconds for physical completion of the preceding turn.
+
+When a usable TBT point and raw vehicle GPS are available, passage evidence supplements physical turn completion. Continuing straight sufficiently beyond a closely passed point cancels the indication without replaying the same audioTurn. Accuracy, continuity and direction checks disable this location-based cancellation for poor GPS, missing points or curved approaches. Fresh navigation status reporting guidance ended or off-route also releases automatic indication. Physical lamps and road behavior still need validation.
+
+
+A TBT hold with confirmed transmission and illumination continues through a receiver `driver_override` status until normal completion or the driver steering cancellation. A missing initial transmission acknowledgement or invalid communication/vehicle input prevents hold output.
+
+## Stock navigation routes and ATC
+
+`VehicleNaviRouteDrive` (vNAVI Route Driving) is OFF by default. It uses compatible stock TBT turn/fork guidance for ATC and builds a local route from map roads and the current instruction. It does not recover the entire stock route; ambiguous nearby parallel roads or branches suppress route synthesis. Connected external navigation and external destination guidance take priority.
+
+On Hyundai/Kia CAN-FD without explicit TBT, compatible ADASIS guidance can also supply clear left/right turns. Both an active calculated route and the matching selected-route turn flag are required; unguided most-probable paths (MPP) are excluded. Recalculation, route cancellation and expired reception discard old candidates. Support depends on the message protocol rather than a model whitelist.
+
+This fallback covers 45–135-degree left/right turns on ordinary roads. It does not infer shallow forks, U-turns, compound junctions or roundabouts; those require explicit TBT. New candidates wait one second for neighboring guidance and can remain active for at most 35 m / 8 s after the turn point. Once explicit TBT has been received during the drive, losing that stream does not switch to ADASIS. Existing ATC settings and steering/lane-change conditions still apply; receiving guidance does not provide automatic passage through every intersection.
+
+Hyundai/Kia CAN-FD can receive compatible 24-byte TBT without a model whitelist, checking length, bus, CRC, reserved fields and freshness. Existing 32-byte camera decoding is preserved. Synthetic CAN checks passed for Ioniq 5, EV6 and EV9; reception of this message on those actual vehicles is not confirmed. EV4 current/total lane decoding and empirical distance corrections remain vehicle-specific.
+
+Enable `VehicleNaviAtcSeparateSettings` to use the stock-specific ATC values; otherwise `AutoTurnControl*` applies. Restart after updating and first verify instruction direction, distance and lane indications. Automated checks do not replace vehicle validation.

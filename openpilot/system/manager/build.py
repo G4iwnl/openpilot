@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import selectors
+import stat
 import subprocess
 import sys
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 
 # NOTE: Do NOT import anything here that needs be built (e.g. params)
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.scons_cache_lock import acquire_cache_lock
 from openpilot.common.file_chunker import get_manifest_path
 from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
@@ -16,7 +18,7 @@ from openpilot.system.hardware import HARDWARE, AGNOS
 from openpilot.system.version import get_build_metadata
 
 MAX_CACHE_SIZE = 4e9 if "CI" in os.environ else 2e9
-CACHE_DIR = Path("/data/scons_cache" if AGNOS else "/tmp/scons_cache")
+CACHE_DIR = Path(os.environ.get("SCONS_CACHE_DIR") or ("/data/scons_cache" if AGNOS else "/tmp/scons_cache"))
 
 TOTAL_SCONS_NODES = 2705
 MAX_BUILD_PROGRESS = 100
@@ -32,15 +34,15 @@ USBGPU_ENUMERATION_POLL_INTERVAL = 1.0
 
 def build_usbgpu_model(spinner: Spinner) -> bool:
   """Build the optional big model without making the normal build depend on it."""
-  from openpilot.selfdrive.modeld.big_model import active_manifest, active_model_path, model_cache_dir
+  from openpilot.selfdrive.modeld.big_model import selected_manifest, model_path as cached_model_path, model_cache_dir
   from openpilot.selfdrive.modeld.big_model_status import write_big_model_status
   from openpilot.selfdrive.modeld.helpers import modeld_pkl_path, usbgpu_pcie_not_ready, usbgpu_present
   from openpilot.system.hardware.usbgpu import check_usbgpu
 
-  model_path = active_model_path()
-  manifest = active_manifest()
-  if model_path is None or manifest is None:
+  manifest = selected_manifest()
+  if manifest is None:
     return False
+  model_path = cached_model_path(manifest)
 
   status_values = {
     "model_id": manifest.model_id,
@@ -51,6 +53,7 @@ def build_usbgpu_model(spinner: Spinner) -> bool:
   # Only ONNX models can fall back to local SCons compilation.
   fallback = 'internal model' if manifest.precompiled_only else 'local compiler'
   from openpilot.selfdrive.modeld.precompiled_model import ensure_precompiled, record_failure
+  from openpilot.selfdrive.modeld.precompiled_validation import camera_sizes, device_context, validation_key, validation_cached, save_validation
   precompiled = None
   try:
     spinner.update("USB eGPU big model\nChecking precompiled model")
@@ -64,11 +67,27 @@ def build_usbgpu_model(spinner: Spinner) -> bool:
   if precompiled is not None:
     try:
       if usbgpu_present():
-        spinner.update("USB eGPU big model\nValidating precompiled model")
-        validation = subprocess.run([sys.executable, '-m', 'openpilot.selfdrive.modeld.precompiled_runner', str(precompiled)],
-                                    cwd=BASEDIR, check=True, timeout=300, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(validation.stdout, end='')
+        sizes, key = camera_sizes(''), None
+        try:
+          device = device_context()
+          sizes = camera_sizes(device['device'])
+          key = validation_key(precompiled, device, sizes)
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+          print('Precompiled validation identity unavailable; running smoke test without cache')
+        if validation_cached(precompiled, key):
+          print('Reusing successful precompiled eGPU validation for this device/runtime')
+        else:
+          spinner.update("USB eGPU big model\nValidating precompiled model")
+          command = [sys.executable, '-m', 'openpilot.selfdrive.modeld.precompiled_runner', str(precompiled)]
+          for width, height in sizes:
+            command += ['--camera', f'{width}x{height}']
+          validation = subprocess.run(command, cwd=BASEDIR, check=True, timeout=300, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+          print(validation.stdout, end='')
+          try:
+            save_validation(precompiled, key)
+          except OSError as exc:
+            print(f'Could not cache successful precompiled validation: {exc}')
       write_big_model_status(model_cache_dir(), "compiled", detail="downloaded precompiled model", **status_values)
       print(f"Using precompiled eGPU model without SCons compilation: {precompiled}")
       return True
@@ -218,6 +237,7 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
     nproc = 2
 
   extra_args = ["--minimal"] if minimal else []
+  cache_option = "--cache-populate"
 
   if AGNOS:
     HARDWARE.set_power_save(False)
@@ -226,9 +246,10 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
   # building with all cores can result in using too
   # much memory, so retry with less parallelism
   compile_output: list[bytes] = []
-  for n in (nproc, nproc/2, 1):
+  attempts = [nproc, nproc/2, 1]
+  for attempt, n in enumerate(attempts):
     compile_output.clear()
-    scons: subprocess.Popen = subprocess.Popen(["scons", f"-j{int(n)}", "--cache-populate", *extra_args], cwd=BASEDIR, env=env,
+    scons: subprocess.Popen = subprocess.Popen(["scons", f"-j{int(n)}", cache_option, *extra_args], cwd=BASEDIR, env=env,
                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert scons.stdout is not None
 
@@ -254,6 +275,20 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
 
     if scons.returncode == 0:
       break
+    compile_output += scons.stdout.read().split(b'\n')
+    if is_cache_lock_failure(compile_output) or any(b'SCons cache is in use:' in line for line in compile_output):
+      message = ("SCons cache lock failed; cache preserved. Reboot to let the launcher repair "
+                 "/data/scons_cache, or check for another running build.")
+      print(message)
+      spinner.update(message)
+      compile_output.append(message.encode('utf8'))
+      break
+    if AGNOS and HARDWARE.get_device_type() == "mici" and cache_option != "--cache-disable":
+      if remove_empty_build_outputs(Path(BASEDIR), CACHE_DIR):
+        spinner.update("Repairing empty build files; retrying without cache")
+        cache_option = "--cache-disable"
+        # One low-memory recovery attempt, including after the last normal attempt.
+        attempts[attempt + 1:] = [1]
 
   if scons.returncode != 0:
     # Read remaining output
@@ -267,25 +302,76 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
 
     # Show TextWindow
     spinner.close()
-    if not os.getenv("CI"):
+    if not os.getenv("CI") and os.getenv("CARROT_STARTUP_RECOVERY") != "1":
       with TextWindow("openpilot failed to build\n \n" + error_s) as t:
         t.wait_for_exit()
     exit(1)
 
-  # enforce max cache size
-  cache_files = [f for f in CACHE_DIR.rglob('*') if f.is_file()]
-  cache_files.sort(key=lambda f: f.stat().st_mtime)
-  cache_size = sum(f.stat().st_size for f in cache_files)
-  for f in cache_files:
-    if cache_size < MAX_CACHE_SIZE:
-      break
-    cache_size -= f.stat().st_size
-    f.unlink()
+  # enforce max cache size only while no other patched SCons process uses it
+  prune_cache(CACHE_DIR)
+
+
+def remove_empty_build_outputs(root: Path, cache_dir: Path) -> int:
+  """Delete zero-byte .o/.os/.a files so a failed comma four build can recover without a manual rebuild.
+
+  A power cut while SCons writes objects leaves zero-byte objects that SCons treats as up to date, so every later
+  boot fails to link. Only regular files are removed (never symlinks or .git), under the SCons cache lock so an
+  active builder is not disturbed. build() calls this only after a failed attempt on mici, then retries once at -j1
+  with --cache-disable. Returns the number of files removed.
+  """
+  removed = 0
+  try:
+    with acquire_cache_lock(cache_dir):
+      for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+          path = Path(directory) / name
+          if path.suffix not in {".o", ".os", ".a"}:
+            continue
+          info = path.lstat()
+          if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+            path.unlink()
+            removed += 1
+            print(f"Removed empty build output: {path.relative_to(root)}")
+  except (OSError, RuntimeError) as exc:
+    print(f"Empty build output recovery stopped: {exc}")
+  return removed
+
+
+def prunable_cache_files(cache_dir: Path) -> list[Path]:
+  # Only cached build results, which SCons keeps in two-character bucket
+  # directories. The top level holds the SCons config (and its lock) and
+  # carrot's Params stamp; pruning those by age breaks or slows the next boot.
+  if not cache_dir.is_dir():
+    return []
+  return [f for d in cache_dir.iterdir() if d.is_dir() and len(d.name) == 2 for f in d.iterdir() if f.is_file()]
+
+
+def is_cache_lock_failure(output: list[bytes]) -> bool:
+  return any(b'SConsLockFailure' in line for line in output)
+
+
+def prune_cache(cache_dir: Path) -> None:
+  # The build just finished, but another process may already have started.
+  try:
+    guard = acquire_cache_lock(cache_dir)
+  except (OSError, RuntimeError) as exc:
+    print(f"Skipping cache pruning: {exc}")
+    return
+  with guard:
+    cache_files = prunable_cache_files(cache_dir)
+    cache_files.sort(key=lambda f: f.stat().st_mtime)
+    cache_size = sum(f.stat().st_size for f in cache_files)
+    for f in cache_files:
+      if cache_size < MAX_CACHE_SIZE:
+        break
+      cache_size -= f.stat().st_size
+      f.unlink()
 
 
 if __name__ == "__main__":
-  spinner = Spinner()
-  spinner.update_progress(0, 100)
-  build_metadata = get_build_metadata()
-  build(spinner, build_metadata.openpilot.is_dirty, minimal = AGNOS)
-  build_usbgpu_model(spinner)
+  with Spinner() as spinner:
+    spinner.update_progress(0, 100)
+    build_metadata = get_build_metadata()
+    build(spinner, build_metadata.openpilot.is_dirty, minimal = AGNOS)
+    build_usbgpu_model(spinner)

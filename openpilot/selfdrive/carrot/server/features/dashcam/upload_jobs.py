@@ -182,6 +182,7 @@ def snapshot(job: dict[str, Any]) -> dict[str, Any]:
     "id": job["id"],
     "action": job["action"],
     "target": job.get("target", "web"),
+    "includeAllFiles": bool(job.get("include_all_files")),
     "status": job["status"],
     "done": job["status"] in ("done", "failed", "canceled"),
     "cancel_requested": bool(job.get("cancel_requested")),
@@ -281,7 +282,7 @@ def prune() -> None:
     _jobs.pop(old["id"], None)
 
 
-def create_job(segments: list[str], target: str = "web") -> dict[str, Any]:
+def create_job(segments: list[str], target: str = "web", *, include_all_files: bool = False) -> dict[str, Any]:
   target = upload.normalize_upload_target(target)
   job_id = uuid.uuid4().hex[:12]
   now = time.time()  # noqa: TID251
@@ -290,6 +291,7 @@ def create_job(segments: list[str], target: str = "web") -> dict[str, Any]:
     "action": "dashcam_upload",
     "target": target,
     "segments": list(segments),
+    "include_all_files": include_all_files,
     "status": "running",
     "log": "",
     "progress": 0,
@@ -336,7 +338,7 @@ def start_job(job: dict[str, Any]) -> asyncio.Task:
 
 
 async def run_upload_segments(
-  segments: list[str], job: dict[str, Any] | None = None, *, target: str = "web",
+  segments: list[str], job: dict[str, Any] | None = None, *, target: str = "web", include_all_files: bool = False,
 ) -> dict[str, Any]:
   target = upload.normalize_upload_target(job.get("target", target) if job else target)
   params = Params() if HAS_PARAMS else None
@@ -384,7 +386,7 @@ async def run_upload_segments(
   async def prepare_one(idx0: int, segment: str) -> tuple[int, list[Any], Exception | None]:
     try:
       async with prepare_sem:
-        return idx0, await asyncio.to_thread(segment_file_summary, segment_dir(segment)), None
+        return idx0, await asyncio.to_thread(segment_file_summary, segment_dir(segment), include_all_files), None
     except Exception as exc:
       return idx0, [], exc
 
@@ -641,7 +643,9 @@ async def run_upload_segments(
 
 async def run_job(job: dict[str, Any]) -> None:
   try:
-    result = await run_upload_segments(list(job.get("segments") or []), job)
+    result = await run_upload_segments(
+      list(job.get("segments") or []), job, include_all_files=bool(job.get("include_all_files")),
+    )
     finish(job, ok=bool(result.get("ok")), result=result)
   except UploadCanceled as exc:
     results = list(job.get("partial_results") or [])

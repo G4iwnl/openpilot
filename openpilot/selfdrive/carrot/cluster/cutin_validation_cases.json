@@ -2,6 +2,159 @@
   "sensitivity": 50,
   "cases": [
     {
+      "id": "ioniq5-pe-705-52-offset-sedan-near-lead",
+      "vehicle_folder": "HYUNDAI_IONIQ_5_PE 7f419ed56030e135",
+      "log": "00000705--b425976950--52/rlog.zst",
+      "source": "front+corner",
+      "window": [25.0, 32.2],
+      "expected": "detect",
+      "validation_stage": "lead_one",
+      "target_track_ids": [61],
+      "required_lead_one_ids": [61],
+      "latest_detection_s": 26.8,
+      "lead_one_continuous_window": [26.8, 32.2],
+      "scene": "Slow merge from the left. Front 61 is the near silver sedan. Before the driver's brake at video 31.86 s the recorded primary still follows the distant car through SCC. Require the physical near track to own L1 through brake onset."
+    },
+    {
+      "id": "carnival-225-28-in-lane-braking-corner-3776",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "00000225--74da14534f--28/rlog.zst",
+      "source": "front+corner",
+      "window": [
+        15.45,
+        17.85
+      ],
+      "expected": "detect",
+      "validation_stage": "lead_two",
+      "target_track_ids": [
+        3776
+      ],
+      "required_lead_two_ids": [
+        3776
+      ],
+      "forbidden_lead_one_ids": [
+        3776
+      ],
+      "latest_detection_s": 16.55,
+      "scene": "User-reported delayed response to the slowing queue on 0e647cd2. Corner 3776 is born inside the ego lane; a CUT-IN requirement cannot establish it as an auxiliary lead. Require independently confirmed in-lane braking corroboration before front acquisition at about 17.85 s. Video is about 0.05004 s after replay time. The qualified radar/vision interval is brief; this is lead selection validation, not a continuous-handover, metric ground-truth, braking or stopping guarantee."
+    },
+    {
+      "id": "carnival-225-28-unconfirmed-and-front-handover",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "00000225--74da14534f--28/rlog.zst",
+      "source": "front+corner",
+      "window": [
+        14.0,
+        15.6
+      ],
+      "expected": "clear",
+      "validation_stage": "lead_two",
+      "target_track_ids": [
+        3776
+      ],
+      "forbidden_lead_one_ids": [
+        3776
+      ],
+      "forbidden_lead_two_ids": [
+        3776
+      ],
+      "scene": "Do not promote a newly acquired corner before continuous measured braking, confident lane occupancy and current visual agreement."
+    },
+    {
+      "id": "carnival-225-28-front-primary-preserved",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "00000225--74da14534f--28/rlog.zst",
+      "source": "front",
+      "window": [
+        18.1,
+        19.5
+      ],
+      "expected": "detect",
+      "validation_stage": "lead_one",
+      "target_track_ids": [
+        41,
+        36
+      ],
+      "required_lead_one_ids": [
+        41,
+        36
+      ],
+      "lead_one_continuous_window": [
+        18.1,
+        19.5
+      ],
+      "scene": "Preserve front 41/36 as primary after acquisition. The new corner backup must not replace L1. Existing auxiliary handoff and cross-sensor aliases remain permitted: forbidding corner 3776 aliases here would incorrectly forbid the same front primary."
+    },
+    {
+      "id": "carnival-222-1-stopping-tail-corner-1193",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "00000222--e22b2b29cf--1/rlog.zst",
+      "source": "front+corner",
+      "window": [53.54, 54.05],
+      "expected": "detect",
+      "validation_stage": "lead_two",
+      "target_track_ids": [1193],
+      "required_lead_two_ids": [1193],
+      "forbidden_lead_one_ids": [1193],
+      "latest_detection_s": 53.56,
+      "lead_two_continuous_window": [53.54, 54.05],
+      "scene": "Carnival stopped-car approach on 0245e76f. Before the relevant front 57 appears, measured corner 1193 agrees with the visual car and both confident inner lane lines. The stopping model tail turns away before the car and rejects ordinary path matching. Require the independently confirmed corner as L2 for all 11 samples, without making corner-only L1 or widening ordinary path gates. Video is about 0.09978 s after replay time; L2 first range is 74.32 m. Earlier lead selection is not closed-loop braking or guaranteed stopping."
+    },
+    {
+      "id": "carnival-222-1-unconfirmed-corner-no-promotion",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "00000222--e22b2b29cf--1/rlog.zst",
+      "source": "front+corner",
+      "window": [49.0, 53.4],
+      "expected": "clear",
+      "validation_stage": "lead_two",
+      "target_track_ids": [1187, 1193],
+      "forbidden_lead_one_ids": [1187, 1193],
+      "forbidden_lead_two_ids": [1187, 1193],
+      "scene": "Same stopped-car encounter before current visual and measured lane corroboration confirms. Preserve abstention from corner-only control; a visible car in the video does not supply missing model confidence or a front measurement."
+    },
+    {
+      "id": "ev9-97-35-tentative-front-phantom-35",
+      "vehicle_folder": "KIA_EV9 a6444e342fe1700f",
+      "log": "00000097--e22228b4eb--35/rlog.zst",
+      "source": "front+corner",
+      "window": [39.5, 41.0],
+      "expected": "clear",
+      "validation_stage": "lead_one",
+      "target_track_ids": [35],
+      "forbidden_lead_one_ids": [35],
+      "forbidden_lead_two_ids": [35],
+      "scene": "EV9 phantom braking on 835bcce07c. Front radar 35 remains native state 1 for 22 central samples, raw range 31.05 to 8.55 m. After the tentative dwell it becomes L1 for one frame at replay 40.647 s (video 40.700 s), corrected range 9.80 m and absolute speed 6.42 m/s. Vision probability is below 0.01 and nearby video shows no corresponding vehicle. Recorded target acceleration reaches -2.04 m/s^2. A tentative front track must not acquire radar-only L1 merely by surviving a timer; retain vision-supported matching. Reflector identity and closed-loop corrected braking are unverified."
+    },
+    {
+      "id": "carnival-1dc-19-stopping-path-endpoint-front-43",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "000001dc--23e0551f1d--19/rlog.zst",
+      "source": "front+corner",
+      "window": [26.8, 28.2],
+      "expected": "detect",
+      "validation_stage": "lead_one",
+      "target_track_ids": [43],
+      "required_lead_one_ids": [43],
+      "latest_detection_s": 26.85,
+      "lead_one_continuous_window": [26.8, 28.2],
+      "scene": "Braking interruption on db4aed1e: measured front 43 and high-probability vision remain present, but the stopping model path ends about 11 m before the lead. A 3 cm terminal segment turns the forward separation into a false 10.93 m dPath. Recorded L1 disappears for 16 frames, replay 27.10-27.85 s, and acceleration requests weaken. Keep front 43 continuously selected through the short-path endpoint without enlarging selection gates. Video time is about 0.053 s after replay time; recorded radar publication time uses another origin. This is recorded-input lead-selection validation, not closed-loop braking validation."
+    },
+    {
+      "id": "carnival-1c8-1-front-position-history-51",
+      "vehicle_folder": "KIA_CARNIVAL_4TH_GEN c4dcf95545dafe68",
+      "log": "000001c8--95bc7cab1c--1/rlog.zst",
+      "source": "front+corner",
+      "window": [40.4, 41.65],
+      "expected": "detect",
+      "validation_stage": "lead_one",
+      "target_track_ids": [51],
+      "required_lead_one_ids": [51],
+      "latest_detection_s": 40.75,
+      "lead_one_continuous_window": [40.70, 41.65],
+      "scene": "User-reported delayed vision/radar match at video 40.57 s. Measured front 51 first appears at 40.542 s and stays spatially aligned with vision while radar reports near zero speed and model velocity remains 14-16 m/s. Repeated front/vision position evidence must acquire L1 by replay 40.75 s without requiring a corner return or stacking another dwell. Replay time precedes video by about 0.099 s. Baseline acquires at video 41.294 s; the later 41.8 s front 51/53 handoff is outside this initial-acquisition case. Recorded-model replay does not establish closed-loop braking performance."
+    },
+    {
       "id": "ev9-6d-31-stationary-corner-phantom-4847",
       "vehicle_folder": "KIA_EV9 a6444e342fe1700f",
       "log": "0000006d--10d12b5baf--31/rlog.zst",
@@ -2148,6 +2301,19 @@
       "scene": "Saved user review scene 09: the uphill white SUV at corner C1013 must be tracked by 16.75s. Camera frames were corrected using qRoadEncodeIdx timestamps. Front F40 has a different bearing and is not assigned as the same target. The requested radar lead deadline remains an open regression."
     },
     {
+      "id": "ev9-125-20-right-roadside-stationary-pair",
+      "vehicle_folder": "KIA_EV9 76665b7de33d4586",
+      "log": "00000125--53364ef9d7--20/rlog.zst",
+      "source": "front+corner",
+      "window": [12.0, 18.0],
+      "expected": "clear",
+      "human_verified": true,
+      "target_track_ids": [2302, 52],
+      "forbidden_lead_one_ids": [2302, 52],
+      "forbidden_lead_two_ids": [2302, 52],
+      "scene": "User-reported false braking near video 14.4s: right roadside returns stay outside the ego lane. Corner 2302 briefly jumps inward in position while reporting almost zero inward velocity; paired front 52 remains near-stationary and outside. The association must not corroborate lane entry or seed a retained L2 through the pass. Check CUT-IN, risk and both lead roles across the complete 12-18s window."
+    },
+    {
       "id": "santafe-92-69-bridge-joint-scc-backup-39",
       "vehicle_folder": "HYUNDAI_SANTA_FE_2022 e2fbe393d4ab01fb",
       "log": "00000092--d1a1129c12--69/rlog.zst",
@@ -2161,6 +2327,49 @@
       "forbidden_lead_one_ids": [39, 0],
       "forbidden_lead_two_ids": [39, 0],
       "scene": "User-reported bridge-joint false braking at 35.60s. Vision and front 35 continuously track the moving vehicle around 17m. SCC jumps to a stationary near-road return also reported as front 39 and previously bypassed independent confirmation into L2 at 35.55-36.05s. The camera shows the road joint approaching without a vehicle at that near range. SCC and front are the same radar, not independent vehicle evidence."
+    },
+    {
+      "id": "sonata-3f2-27-braking-front-continuity-50",
+      "vehicle_folder": "HYUNDAI_SONATA 81685acfb327ceef",
+      "log": "000003f2--3246ccd0e1--27/rlog.zst",
+      "source": "front",
+      "window": [0.3, 6.0],
+      "expected": "detect",
+      "human_verified": false,
+      "validation_stage": "lead_one",
+      "target_track_ids": [50],
+      "required_lead_one_ids": [50],
+      "lead_one_continuous_window": [0.3, 6.0],
+      "forbidden_lead_one_ids": [42],
+      "scene": "User-reported close automatic stop. Log-derived regression: confirmed center front 50 remains measured while braking through 4m/s to rest. A similar-speed front 42 appears about 2.3m farther away and must not replace it solely when the moving-acquisition speed gate closes. The screenshot and kinematics support the nearer return; physical identity of the farther reflection is not established. Times use replay frame origin; video is about 0.10s later."
+    },
+    {
+      "id": "k8-35f-52-right-cutin-7480",
+      "vehicle_folder": "KIA_K8_HEV_1ST_GEN b34d1abb87cce93b",
+      "log": "0000035f--2d84b8a557--52/rlog.zst",
+      "source": "front+corner",
+      "window": [2.35, 4.05],
+      "expected": "detect",
+      "human_verified": false,
+      "validation_stage": "lead_two",
+      "target_track_ids": [7480],
+      "latest_detection_s": 3.35,
+      "scene": "Right sedan closing ahead on a bend. Corner 7480 and front 50 converge inward while front 61 is the original lead. Require control-facing L2 by the reported screenshot (3.38s video, nearest replay frame 3.35s). Baseline first selects C7480 at 3.95s; a late selection must fail."
+    },
+    {
+      "id": "id4-29e-46-night-vision-transition-281",
+      "vehicle_folder": "VOLKSWAGEN_ID4_MK1 0533127c99413d35",
+      "log": "0000029e--eeb1d0a58f--46/rlog.zst",
+      "source": "front",
+      "window": [38.0, 59.8],
+      "expected": "detect",
+      "human_verified": false,
+      "validation_stage": "lead_one",
+      "target_track_ids": [281],
+      "required_lead_one_ids": [281],
+      "lead_one_continuous_window": [38.0, 59.8],
+      "forbidden_lead_one_ids": [-1],
+      "scene": "User-reported repeated deceleration pulses during night driving. Front track 281 remains measured while brief visual distance/speed outliers replace it for 0.04-0.14s. Require continuous measured L1 through the complete late segment. A new visual target must remain kinematically consistent for 0.20s before replacing a healthy existing front track. Replay seconds use the first model exposure and video is about 0.05s later. This is a log-derived continuity regression, not a visual ground-truth speed annotation."
     }
   ]
 }

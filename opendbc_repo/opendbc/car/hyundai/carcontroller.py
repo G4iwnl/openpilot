@@ -1,17 +1,22 @@
 from collections import deque
 
 import numpy as np
+from opendbc.car.hyundai.scalar import clip_float
 from opendbc.can import CANPacker
-from opendbc.car.carlog import carlog
-from opendbc.car import Bus, DT_CTRL, apply_driver_steer_torque_limits, common_fault_avoidance, make_tester_present_msg, structs, apply_std_steer_angle_limits
+from opendbc.car import Bus, CanData, DT_CTRL, apply_driver_steer_torque_limits, common_fault_avoidance, make_tester_present_msg, structs, \
+  apply_std_steer_angle_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.stopping import CanfdStopping
+from opendbc.car.hyundai.steering_handover import SteeringHandover
+from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags
+from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags, HyundaiSafetyFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.car.hyundai.values import get_pedal_interceptor_params
+from opendbc.car.pedal_interceptor import PedalInterceptor
 from openpilot.common.filter_simple import MyMovingAverage
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -19,6 +24,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 from openpilot.common.params import Params
+from openpilot.common.runtime_diagnostics import PhaseTiming
 
 # EPS faults if you apply torque while the steering angle is above 90 degrees for more than 1 second
 # All slightly below EPS thresholds to avoid fault
@@ -34,11 +40,28 @@ PRE_OVERRIDE_FILTERED_MIN_RATIO = 0.65
 PRE_OVERRIDE_MIN_RATE_RATIO = 0.50
 PRE_OVERRIDE_CONFIRM_FRAMES = 2
 PRE_OVERRIDE_MAX_TORQUE_DELTA = -10.0
+# Hand-resting torque blips shorter than this must not stretch recovery_time.
+OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
 LARGE_ANGLE_UNWIND_RATE = 1.5  # deg/tick: allow a quicker return from the EPS fault-angle region
 CANFD_JERK_UPPER_MIN = 1.0
 CANFD_JERK_LIMIT_MAX = 5.0
+# CanfdBlinkerKick (verified SPAS/stalk protocol on the camera-SCC harness, CAN-FD): in D at any speed the parking ECU (APRK, 0x7B1) is
+# asked to go quiet around a kick and SPAS2 BLINKER_CONTROL is sent in its place; its default session is restored right
+# after the kick
+APRK_ADDR = 0x7B1
+APRK_EXT_SESSION = bytes([0x02, 0x10, 0x03, 0, 0, 0, 0, 0])
+APRK_COM_DISABLE = bytes([0x03, 0x28, 0x83, 0x01, 0, 0, 0, 0])
+APRK_DEFAULT_SESSION = bytes([0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
+# Acknowledged handoff: SPAS frames go out only after the ECU answered 10 03 (50 03) and its own SPAS1/SPAS2 stayed
+# off ECAN for 0.1 s; they stop the moment a stock frame shows up again. On the Ioniq 5 PE the ECU never answered on bus 0
+# (0 of ~140, 10-26..30) and frames written over the live stock stream caused bus-offs, so the request also goes to ACAN,
+# where a second SPAS1 stream runs, and an unanswered request falls back to the panda piggyback (CanfdBlinkerKickMode).
+APRK_IDLE, APRK_ASK, APRK_WAIT_QUIET, APRK_ACTIVE, APRK_FAILED = range(5)
+APRK_REPLY_FRAMES = int(0.4 / DT_CTRL)
+APRK_QUIET_NANOS = 100_000_000
+APRK_NO_REPLY_CACHE_NANOS = 60_000_000_000
 CANFD_JERK_ERROR_DELAY = 0.5
 CANFD_JERK_ERROR_FILTER_TIME = 0.4
 CANFD_JERK_ERROR_DEADBAND = 0.25
@@ -84,7 +107,7 @@ def process_hud_alert(enabled, fingerprint, hud_control):
   return sys_warning, sys_state, left_lane_warning, right_lane_warning
 
 def rate_limit(x, x_last, lo, hi):
-  return float(np.clip(x, x_last + lo, x_last + hi))
+  return clip_float(x, x_last + lo, x_last + hi)
 
 
 def calculate_canfd_jerk_limits(accel: float, jerk: float, tracking_error: float = 0.0) -> tuple[float, float]:
@@ -123,7 +146,7 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
   max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.2, 0.4], [2.0, 1.5, 0.8]))
   v = max(float(v_ego), 1.0)
 
-  target_sw = float(np.clip(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg))
+  target_sw = clip_float(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg)
   if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
     # Keep low/mid-speed angle commands quieter without reducing LKAS_ANGLE_MAX_TORQUE.
     # Allow the angle, but slow the arrival: 0~15 kph ramps 0.8->1.1 deg/tick,
@@ -166,28 +189,33 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
   cmd_rw = rate_limit(target_rw, last_rw, -max_drw_per_tick_deg, max_drw_per_tick_deg)
 
   # --- accel clip ---
-  cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
+  cmd_rw = clip_float(cmd_rw, -rw_max, rw_max)
 
   if not lat_active:
     cmd_rw = float(steering_sw_deg) / steer_ratio
 
   cmd_sw = cmd_rw * steer_ratio
-  return float(np.clip(cmd_sw, -steer_sw_max_deg, steer_sw_max_deg))
+  return clip_float(cmd_sw, -steer_sw_max_deg, steer_sw_max_deg)
 
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
     self.CAN = CanBus(CP)
     self.params = CarControllerParams(CP)
+    self.runtime_timing = PhaseTiming()
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.angle_limit_counter = 0
 
     self.accel_last = 0
     self.accel_value_last = 0.0
-    # Refreshed with the other live settings in update().
-    self.canfd_stopping = CanfdStopping() if Params().get_bool("CanfdStopRetry") else None
+    self.display_lead_lateral = hyundaicanfd.DisplayLeadLateralFilter()
+    self.canfd_stopping = (CanfdStopping()
+                           if CP.flags & HyundaiFlags.CANFD and CP.openpilotLongitudinalControl else None)
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
+    pedal_interceptor_params = get_pedal_interceptor_params(CP)
+    self.pedal_interceptor = (PedalInterceptor(CANPacker(dbc_names[Bus.party]), pedal_interceptor_params)
+                              if pedal_interceptor_params is not None else None)
     self.last_button_frame = 0
 
     self.hyundai_jerk = HyundaiJerk()
@@ -197,6 +225,14 @@ class CarController(CarControllerBase):
     self.blinking_signal = False # 1Hz
     self.blinking_frame = int(1.0 / DT_CTRL)
     self.soft_hold_mode = 2
+    self.blinker_control = False
+    self.kick_output_ready = False  # card owns the shared USB/BLE/native output lease
+    self.blinker_kick_mode = 1  # CanfdBlinkerKickMode: 0 only after an ack; anything else (a stored 2/3 too) is 1, piggyback
+    self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked, self.aprk_buses = APRK_IDLE, 0, 0, False, ()
+    self.aprk_no_reply_at = 0
+    self.kick_direction = 0  # Fresh common-policy request, supplied by card.
+    self.kick_request_id = self.aprk_request_id = None
+    self.blinker_side = 0
 
     self.activateCruise = 0
     self.button_wait = 12
@@ -209,17 +245,23 @@ class CarController(CarControllerBase):
     self.button_spam3 = 1
 
     self.apply_angle_last = 0
+    self.steering_template_ready = False
     self.lkas_max_torque = 0
     self.angle_max_torque = 250
     self.steering_pressed_prev = False
     self.recovering_from_override = False
     self.full_recovery_frames = 0
     self.repeated_override_count = 0
+    self.steering_pressed_frames = 0
     self.override_latched = False
     self.override_release_frames = 0
     self.driver_torque_filtered = 0.0
     self.driver_torque_filtered_prev = 0.0
     self.pre_override_frames = 0
+
+    self.steer_handover = SteeringHandover()
+    self.handover_model_frame = None
+    self.handover_model_time = 0
 
     self.lkas11_active = False
 
@@ -236,14 +278,87 @@ class CarController(CarControllerBase):
     self.steerDeltaUpOrg = self.steerDeltaUp = self.steerDeltaUpLC = self.params.STEER_DELTA_UP
     self.steerDeltaDownOrg = self.steerDeltaDown = self.steerDeltaDownLC = self.params.STEER_DELTA_DOWN
 
-  def _update_canfd_stop_retry(self, params):
-    enabled = params.get_bool("CanfdStopRetry")
-    if enabled != (self.canfd_stopping is not None):
-      self.canfd_stopping = CanfdStopping() if enabled else None
-      carlog.warning({"event": "canfd_stop_retry_setting", "enabled": enabled})
+  def aprk_blinkers(self, CS):
+    ret = []
+    direction = self.kick_direction
+    opposite = CS.out.rightBlinker if direction == 3 else CS.out.leftBlinker
+    want = (self.blinker_control and self.kick_output_ready and direction in (3, 4) and
+            CS.out.gearShifter == structs.CarState.GearShifter.drive and not opposite)
+    if self.kick_request_id != self.aprk_request_id:
+      # A fresh policy request restarts admission, including after a failed
+      # request. A continuing request never repeatedly retries the ECU.
+      ret += [CanData(APRK_ADDR, APRK_DEFAULT_SESSION, bus) for bus in self.aprk_buses]
+      self.aprk_state, self.aprk_buses = APRK_IDLE, ()
+      self.aprk_request_id = self.kick_request_id
+    self.blinker_side = direction if want else 0
+    now, stock, ack = getattr(CS, "can_nanos", 0), getattr(CS, "aprk_stock_nanos", 0), getattr(CS, "aprk_ack_nanos", 0)
+    # Repeated unanswered probes add 400 ms to every lamp. Remember only a
+    # recent failed probe while the verified stock stream and output owner stay
+    # healthy. Mode 0, a late reply or loss of continuity requires a new probe.
+    if (self.blinker_kick_mode == 0 or not self.blinker_control or not self.kick_output_ready or
+        not 0 <= now-stock < APRK_QUIET_NANOS or ack > self.aprk_no_reply_at or
+        not 0 <= now-self.aprk_no_reply_at < APRK_NO_REPLY_CACHE_NANOS):
+      self.aprk_no_reply_at = 0
+
+    def give_back():
+      restore = [CanData(APRK_ADDR, APRK_DEFAULT_SESSION, bus) for bus in self.aprk_buses]
+      self.aprk_state, self.aprk_buses = (APRK_FAILED if want else APRK_IDLE), ()
+      return ret + restore
+
+    if not want:
+      ret = give_back()
+    elif self.aprk_state == APRK_IDLE:
+      if self.aprk_no_reply_at:
+        # Use the existing panda stock-following path without another UDS
+        # session. Fresh policy admission and all cancellation guards remain.
+        self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked = APRK_ACTIVE, self.frame, now, False
+      else:
+        self.aprk_buses = (self.CAN.ECAN, self.CAN.ACAN)
+        ret += [CanData(APRK_ADDR, APRK_EXT_SESSION, bus) for bus in self.aprk_buses]
+        self.aprk_state, self.aprk_frame, self.aprk_nanos = APRK_ASK, self.frame, now
+    elif self.aprk_state == APRK_ASK:
+      if ack >= self.aprk_nanos and ack > 0:
+        self.aprk_no_reply_at = 0
+        ret += [CanData(APRK_ADDR, APRK_COM_DISABLE, bus) for bus in self.aprk_buses]
+        self.aprk_state, self.aprk_frame = APRK_WAIT_QUIET, self.frame
+      elif self.frame - self.aprk_frame >= APRK_REPLY_FRAMES:
+        if self.blinker_kick_mode == 0:
+          return give_back()  # mode 0 blinks only after an ack
+        # No answer (Ioniq 5 PE: 0 of ~180 requests, 10-24..11-05): the stock stream stays on the bus. Mode 1: panda holds
+        # each of our SPAS frames and sends it right behind the stock one (hyundai_canfd_rx_tx_hook), so the same id
+        # never starts twice at once - 10-30..11-02 that collision made error frames in 78/111 kicks and bus-off in 33.
+        self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked = APRK_ACTIVE, self.frame, now, False
+        if 0 <= now-stock < APRK_QUIET_NANOS:
+          self.aprk_no_reply_at = now
+    elif self.aprk_state == APRK_WAIT_QUIET:
+      if self.frame - self.aprk_frame >= APRK_QUIET_NANOS // 10_000_000 and now - stock >= APRK_QUIET_NANOS:
+        self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked = APRK_ACTIVE, self.frame, now, True
+      elif self.frame - self.aprk_frame >= APRK_REPLY_FRAMES:
+        return give_back()
+    elif self.aprk_state == APRK_ACTIVE:
+      if self.aprk_acked and stock > self.aprk_nanos:
+        return give_back()  # the ECU came back: stop before our frames collide with its own
+      if self.frame % 100 == 0:
+        ret += [make_tester_present_msg(APRK_ADDR, bus, suppress_response=True) for bus in self.aprk_buses]
+      # every frame (100 Hz), twice APRK's 50 Hz: 10-26 APRK stayed on, so its BLINKER_CONTROL 0 frames interleave with ours
+      ret.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, self.blinker_side == 3, self.blinker_side == 4))
+    return ret
 
   def update(self, CC, CS, now_nanos):
+    self.runtime_timing.reset()
 
+    if not self.steering_template_ready and self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CAMERA_SCC:
+      template = CS.lfa_alt if self.CP.flags & HyundaiFlags.ANGLE_CONTROL else CS.lfa
+      self.steering_template_ready = template is not None
+      if not self.steering_template_ready and CC.latActive:
+        # Do not run an invisible steering ramp while camera TX discovery is
+        # pending. Inactive handling below tracks the wheel and clears torque
+        # and handover history, so the first emitted command starts bounded.
+        CC = CC.as_builder()
+        CC.latActive = False
+        CC = CC.as_reader()
+
+    self.runtime_timing.mark('hyundai_template')
     if self.frame % 50 == 0:
       params = Params()
       self.max_angle_frames = params.get_int("MaxAngleFrames")
@@ -275,6 +390,11 @@ class CarController(CarControllerBase):
         self.steerDeltaDownLC = self.steerDeltaDown
 
       self.soft_hold_mode = 1 if params.get_int("AutoCruiseControl") > 1 else 2
+      # CANFD_BLINKER_KICK: set at fingerprint time only for verified SPAS/stalk protocol on the camera-SCC harness, and panda admits the Kick
+      # ids only with it. The setting can still switch the Kick off mid-drive; switching it on waits for the next start.
+      self.blinker_control = (any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in self.CP.safetyConfigs)
+                              and params.get_bool("CanfdBlinkerKick"))
+      self.blinker_kick_mode = params.get_int("CanfdBlinkerKickMode")
       self.hapticFeedbackWhenSpeedCamera = int(params.get_int("HapticFeedbackWhenSpeedCamera"))
 
       self.button_spam1 = params.get_int("CruiseButtonTest1")
@@ -283,10 +403,10 @@ class CarController(CarControllerBase):
       self.speed_from_pcm = params.get_int("SpeedFromPCM")
 
       self.canfd_debug = params.get_int("CanfdDebug")
-      self._update_canfd_stop_retry(params)
       self.camera_scc_params = params.get_int("HyundaiCameraSCC")
       self.enable_corner_radar = params.get_int("EnableCornerRadar")
       self.paddle_mode = params.get_int("PaddleMode")
+    self.runtime_timing.mark('hyundai_params')
 
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -332,10 +452,12 @@ class CarController(CarControllerBase):
 
     steering_pressed_rising = CS.out.steeringPressed and not self.steering_pressed_prev
     if steering_pressed_rising:
+      self.recovering_from_override = True
+    self.steering_pressed_frames = self.steering_pressed_frames + 1 if CS.out.steeringPressed and CC.latActive else 0
+    if self.steering_pressed_frames == OVERRIDE_COUNT_MIN_FRAMES:
       if 0 < self.full_recovery_frames < int(5.0 / DT_CTRL):
         self.repeated_override_count = min(self.repeated_override_count + 1, 3)
       self.full_recovery_frames = 0
-      self.recovering_from_override = True
 
     torque_threshold = max(self.params.STEER_THRESHOLD, 1.0)
     # Filter signed torque so alternating sensor noise cancels out before its
@@ -419,8 +541,7 @@ class CarController(CarControllerBase):
 
       # During recovery, taper the rate to zero. Only steeringPressed can reduce authority.
       torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
-    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta,
-                                         self.params.ANGLE_MIN_TORQUE, angle_torque_cap))
+    self.lkas_max_torque = clip_float(self.lkas_max_torque + torque_delta, self.params.ANGLE_MIN_TORQUE, angle_torque_cap)
 
     if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= self.angle_max_torque:
       self.recovering_from_override = False
@@ -445,6 +566,33 @@ class CarController(CarControllerBase):
 
     self.steering_pressed_prev = CS.out.steeringPressed if CC.latActive else False
 
+    # Keep legacy history independent, but let an active handover select total
+    # authority. A legacy max() would bypass its error-dependent recovery rate.
+    steering_authority = self.lkas_max_torque
+    if angle_control:
+      model = CS.modelV2
+      if model is not None and model.frameId != self.handover_model_frame:
+        self.handover_model_frame = model.frameId
+        self.handover_model_time = now_nanos
+      model_valid = (model is not None and 0 <= now_nanos - self.handover_model_time <= 150_000_000 and
+                     len(model.position.yStd) > 10 and np.isfinite(model.position.yStd[10]) and
+                     0 <= model.position.yStd[10] <= 0.3)
+      previous_handover_state = self.steer_handover.state
+      steering_authority = self.steer_handover.update(
+        # Combined convergence/release recovery is standard for angle control.
+        mode=3, now=now_nanos * 1e-9, baseline=self.lkas_max_torque,
+        minimum=self.params.ANGLE_MIN_TORQUE, maximum=self.angle_max_torque,
+        driver=driver_torque, threshold=torque_threshold, pressed=CS.out.steeringPressed,
+        target_error=actuators.steeringAngleDeg - CS.out.steeringAngleDeg,
+        command_error=apply_angle - CS.out.steeringAngleDeg, speed=CS.out.vEgoRaw,
+        wheelbase=self.CP.wheelbase, steer_ratio=self.CP.steerRatio, active=CC.latActive,
+        valid=bool(CS.out.canValid and not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent and model_valid),
+      )
+      if self.frame % 100 == 0 or previous_handover_state != self.steer_handover.state:
+        carlog.info("SteeringHandover mode=3 state=%s effort=%.3f error=%.3f legacy=%.1f cap=%.1f",
+                    self.steer_handover.state, self.steer_handover.effort or 0.0,
+                    self.steer_handover.error, self.lkas_max_torque, steering_authority)
+
     self.apply_angle_last = apply_angle
 
     # Hold torque with induced temporary fault when cutting the actuation bit
@@ -452,8 +600,9 @@ class CarController(CarControllerBase):
 
     self.apply_torque_last = apply_torque
 
+    self.runtime_timing.mark('hyundai_steering')
     # accel + longitudinal
-    accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
+    accel = clip_float(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)
     stopping = actuators.longControlState == LongCtrlState.stopping
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
@@ -486,12 +635,14 @@ class CarController(CarControllerBase):
 
 
 
+    self.runtime_timing.mark('hyundai_hud')
     can_sends = []
 
     # *** common hyundai stuff ***
 
     # tester present - w/ no response (keeps relevant ECU disabled)
-    if self.frame % 100 == 0 and not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC) and self.CP.openpilotLongitudinalControl:
+    if (self.frame % 100 == 0 and not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC) and
+        self.CP.openpilotLongitudinalControl and self.pedal_interceptor is None):
       # for longitudinal control, either radar or ADAS driving ECU
       addr, bus = 0x7d0, self.CAN.ECAN if self.CP.flags & HyundaiFlags.CANFD else 0
       if self.CP.flags & HyundaiFlags.CANFD_HDA2.value:
@@ -509,9 +660,9 @@ class CarController(CarControllerBase):
       hda2_long = hda2 and self.CP.openpilotLongitudinalControl
       # steering control
       if camera_scc:
-        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, self.lkas_max_torque, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, steering_authority, angle_control))
       else:
-        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, self.lkas_max_torque, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
 
       # prevent LFA from activating on HDA2 by sending "no lane lines detected" to ADAS ECU
       if self.frame % 5 == 0 and hda2 and not camera_scc:
@@ -519,25 +670,39 @@ class CarController(CarControllerBase):
 
       # LFA and HDA icons
       if self.frame % 5 == 0 and (not hda2 or hda2_long or camera_scc):
-        can_sends.extend(hyundaicanfd.create_lfahda_cluster(self.packer, CS, self.CAN, CC.longActive, CC.latActive))
+        can_sends.extend(hyundaicanfd.create_lfahda_cluster(
+          self.packer, CS, self.CAN, CC.longActive, CC.latActive,
+          suppress_camera_auto_disengage=bool(camera_scc and self.car_fingerprint in (
+            CAR.GENESIS_GV70_1ST_GEN, CAR.KIA_SORENTO_HEV_4TH_GEN,
+          )),
+          dm_alert=hud_control.driverMonitoringAlert if (CS.adrv_0x161 is None or
+                   (camera_scc and not self.CP.openpilotLongitudinalControl)) else 0,
+        ))
         if not camera_scc:
           can_sends.extend(hyundaicanfd.create_lfa_icon_non_camera_scc(self.packer, CS, self.CAN, CC))
 
       # blinkers
       if hda2 and self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
         can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, CC.leftBlinker, CC.rightBlinker))
+      # Reject cached CarParams containing the retired host-SPAS flag;
+      # A switched-off kick still restores its session and invalidates idle probe memory.
+      elif not self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and (self.blinker_control or self.aprk_state or self.aprk_no_reply_at):
+        can_sends.extend(self.aprk_blinkers(CS))
 
       if self.camera_scc_params in [2, 3]:
         self.canfd_toggle_adas(CC, CS)
+      self.runtime_timing.mark('hyundai_canfd_lateral')
       if self.CP.openpilotLongitudinalControl:
+        hud_lateral = self.display_lead_lateral.update(getattr(CS, "radarState", None), getattr(CS, "modelV2", None))
         self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
         self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
+        self.runtime_timing.mark('hyundai_jerk')
 
         if True: #not camera_scc:
           can_sends.extend(hyundaicanfd.create_ccnc_messages(
             self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control, apply_angle,
             left_lane_warning, right_lane_warning, self.enable_corner_radar, stopping,
-            self.canfd_debug, self.paddle_mode,
+            self.canfd_debug, self.paddle_mode, hud_lateral=hud_lateral, now_nanos=now_nanos,
           ))
           if hda2:
             can_sends.extend(hyundaicanfd.create_adrv_messages(self.CP, self.packer, self.CAN, self.frame))
@@ -545,17 +710,27 @@ class CarController(CarControllerBase):
             can_sends.extend(hyundaicanfd.create_fca_warning_light(self.CP, self.packer, self.CAN, self.frame))
         if self.frame % 2 == 0:
           if self.CP.flags & HyundaiFlags.CAMERA_SCC.value:
-            msg, self.accel_value_last = hyundaicanfd.create_acc_control_scc2(
-              self.packer, self.CAN, CC.enabled, self.accel_value_last, accel, stopping, CC.cruiseControl.override,
-              set_speed_in_units, hud_control, self.hyundai_jerk, CS, self.canfd_stopping,
-            )
+            if CC.enabled:
+              CS.stock_adopt_pending = False
+            msg = None
+            # stock cruise hand-over (carstate._update_stock_adopt): send nothing, so panda keeps forwarding the camera's
+            # cruising SCC until openpilot engages
+            if not getattr(CS, "stock_adopt_pending", False):
+              msg, self.accel_value_last = hyundaicanfd.create_acc_control_scc2(
+                self.packer, self.CAN, CC.enabled, self.accel_value_last, accel, stopping, CC.cruiseControl.override,
+                set_speed_in_units, hud_control, self.hyundai_jerk, CS, self.canfd_stopping, hud_lateral=hud_lateral,
+              )
             if msg is not None:
               can_sends.append(msg)
             can_sends.extend(hyundaicanfd.create_tcs_messages(self.packer, self.CAN, CS)) # for sorento SCC radar...
           else:
-            can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping,
-                                                             CC.cruiseControl.override, set_speed_in_units, hud_control,
-                                                             self.hyundai_jerk.jerk_u, self.hyundai_jerk.jerk_l, CS, self.canfd_stopping))
+            msg, self.accel_value_last = hyundaicanfd.create_acc_control(
+              self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping,
+              CC.cruiseControl.override, set_speed_in_units, hud_control,
+              self.hyundai_jerk.jerk_u, self.hyundai_jerk.jerk_l, CS, self.canfd_stopping,
+              accel_value_last=self.accel_value_last,
+            )
+            can_sends.append(msg)
             self.accel_last = accel
       else:
         # button presses
@@ -570,7 +745,8 @@ class CarController(CarControllerBase):
           can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
                                                     torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
                                                     hud_control.leftLaneVisible, hud_control.rightLaneVisible,
-                                                    left_lane_warning, right_lane_warning, self.is_ldws_car))
+                                                    left_lane_warning, right_lane_warning, self.is_ldws_car,
+                                                    dm_alert=hud_control.driverMonitoringAlert))
         self.lkas11_active = True
 
       if not self.CP.openpilotLongitudinalControl:
@@ -579,7 +755,7 @@ class CarController(CarControllerBase):
         can_sends.append(hyundaican.create_mdps12(self.packer, self.frame, CS.mdps12))
 
       casper_ev = self.CP.carFingerprint == CAR.HYUNDAI_CASPER_EV
-      if self.frame % 2 == 0 and self.CP.openpilotLongitudinalControl:
+      if self.frame % 2 == 0 and self.CP.openpilotLongitudinalControl and self.pedal_interceptor is None:
         self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
         self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
         #jerk = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
@@ -600,7 +776,7 @@ class CarController(CarControllerBase):
         can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
 
       # 5 Hz ACC options
-      if self.frame % 20 == 0 and self.CP.openpilotLongitudinalControl:
+      if self.frame % 20 == 0 and self.CP.openpilotLongitudinalControl and self.pedal_interceptor is None:
         if camera_scc:
           if CS.scc13 is not None:
             if casper_ev:
@@ -611,19 +787,30 @@ class CarController(CarControllerBase):
           can_sends.extend(hyundaican.create_acc_opt(self.packer, self.CP))
 
       # 2 Hz front radar options
-      if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and not camera_scc:
+      if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and not camera_scc and self.pedal_interceptor is None:
         can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
 
+    if self.pedal_interceptor is not None:
+      pedal_active = (CC.longActive and not CS.pedal_interceptor_cruise_blocked and
+                      not CS.pedal_interceptor_state.faulted and
+                      not CC.cruiseControl.override and not CS.out.gasPressed and not CS.out.brakePressed)
+      pedal_message = self.pedal_interceptor.update(self.frame, pedal_active, accel, CS.out.vEgo, hud_control.setSpeed)
+      if pedal_message is not None:
+        can_sends.append(pedal_message)
+
+    self.runtime_timing.mark('hyundai_can_remaining')
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
     # torqueOutputCan reflects the steering authority value actually sent over CAN.
     # Torque-control platforms send the signed torque command, while angle-control
     # platforms send LKAS_ANGLE_MAX_TORQUE alongside the requested angle.
-    new_actuators.torqueOutputCan = self.lkas_max_torque if angle_control else apply_torque
+    new_actuators.torqueOutputCan = steering_authority if angle_control else apply_torque
     new_actuators.steeringAngleDeg = float(apply_angle)
     new_actuators.accel = accel
+    new_actuators.stopObjectActive = bool(self.canfd_stopping is not None and self.canfd_stopping.stop_object_active)
 
     self.frame += 1
+    self.runtime_timing.mark('hyundai_output')
     return new_actuators, can_sends
 
 

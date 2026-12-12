@@ -253,6 +253,7 @@ function renderUIText() {
   setText("btnToolsCarSelect", getUIText("car_select", "Car Select"));
   setText("btnToolsLanguage", getUIText("language", "Language"));
   setText("btnToolsWebSettings", getUIText("web_settings", "Web Settings"));
+  setText("toolsAssistantLabel", getUIText("assistant_title", "ChatGPT assistant"));
   setText("btnDeviceInfo", getUIText("info", "Info"));
   setText("btnGitBranch", "change branch");
   setText("btnGitResetRepo", "reset repo");
@@ -317,8 +318,10 @@ function renderUIText() {
     btnSettingSearchSubmit.setAttribute("aria-label", s.setting_search || "Search Settings");
     btnSettingSearchSubmit.title = s.setting_search || "Search Settings";
   }
-  if (typeof renderSettingSearchResults === "function" && settingSearchPanel && !settingSearchPanel.hidden) {
-    renderSettingSearchResults(settingSearchInput?.value || "");
+  // The overlay panel view is created by pages/setting.js; re-render its
+  // results so a language change re-labels the visible list.
+  if (typeof settingSearchPanelView !== "undefined" && settingSearchPanelView.isOpen()) {
+    settingSearchPanelView.render();
   }
   setText("appBranchPickerTitle", s.branch_select);
   setText("appBranchPickerClose", s.close);

@@ -235,7 +235,7 @@ void loggerd_thread() {
     const bool encoder = util::ends_with(it.name, "EncodeData");
     // publish-only encode streams loggerd must not consume: no EncoderInfo in
     // cameras_logged, so handling them crashes handle_encoder_msg
-    const bool livestream_encoder = util::starts_with(it.name, "livestream") || util::starts_with(it.name, "youtube");
+    const bool livestream_encoder = util::starts_with(it.name, "livestream");
     const bool record_audio = (it.name == "rawAudioData") && Params().getBool("RecordAudio");
     if (it.should_log || (encoder && !livestream_encoder) || record_audio) {
       LOGD("logging %s", it.name.c_str());
@@ -347,7 +347,7 @@ void loggerd_thread() {
 int main(int argc, char** argv) {
   if (!Hardware::PC()) {
     int ret;
-    ret = util::set_core_affinity({0, 1, 2, 3});
+    ret = util::set_core_affinity({0, 1, 2});
     assert(ret == 0);
     // TODO: why does this impact camerad timings?
     //ret = util::set_realtime_priority(1);

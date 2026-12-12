@@ -26,6 +26,10 @@ a.out
 .*.un~
 *.tmp
 .tmp_radar_*
+# Local analysis archives and scratch work (never publish vehicle captures).
+/.analysis/
+/.tmp_*
+__pycache__/
 *.o
 *.o-*
 *.os
@@ -106,3 +110,9 @@ Pipfile
 .history
 .ionide
 .vs
+
+# Extracted internal policy runtime, reproduced from the verified source archive.
+openpilot/selfdrive/modeld/models/.cheddar-runtime/
+
+# Local Windows native CPU test builds
+*.pyd

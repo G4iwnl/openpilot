@@ -21,6 +21,77 @@ env:
   CI: 1
 
 jobs:
+  comma_connect:
+    name: comma Connect offline policy and C3 modem
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest pytest-mock requests
+      - run: >-
+          python -m pytest -q -c /dev/null --confcutdir=openpilot/system/tests
+          openpilot/system/tests/test_comma_connect.py
+          openpilot/system/tests/test_c3_modem.py
+          openpilot/system/tests/test_setup_download.py
+          openpilot/system/tests/test_agnos_download_cache.py
+          openpilot/common/tests/test_repo_update.py
+
+  egpu_startup:
+    name: eGPU selected-model startup
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest numpy scons
+      - name: Check branch changes, delivery retries and startup ordering
+        run: |
+          bash -n launch_chffrplus.sh
+          python -m pytest -c /dev/null --rootdir=. --noconftest -q \
+            openpilot/selfdrive/modeld/tests/test_big_model_startup.py \
+            openpilot/selfdrive/modeld/tests/test_big_model.py \
+            openpilot/selfdrive/modeld/tests/test_big_model_delivery.py \
+            openpilot/selfdrive/modeld/tests/test_precompiled_model.py \
+            openpilot/selfdrive/modeld/tests/test_precompiled_rejection_retry.py \
+            openpilot/selfdrive/modeld/tests/test_egpu_worker_progress.py \
+            openpilot/selfdrive/modeld/tests/test_egpu_events.py \
+            openpilot/selfdrive/modeld/tests/test_egpu_recovery.py \
+            openpilot/selfdrive/modeld/tests/test_helpers.py::test_usbgpu_compiled_path_waits_for_selected_model_instead_of_previous \
+            openpilot/system/tests/test_model_build_cache.py \
+            openpilot/system/tests/test_launch_order.py
+
+  dm_cadence:
+    name: DM live restart cadence
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - name: Check prolonged camera absence, restart and scheduling stalls
+        run: >-
+          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/selfdrive/monitoring -q
+          openpilot/selfdrive/monitoring/test_dm2_cadence.py
+
+  lane_model_speed:
+    name: Lane-mode model speed fallback
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest numpy pycapnp
+      - name: Check speed mismatch, original deceleration and planner routing
+        run: >-
+          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/selfdrive/controls/tests -q
+          openpilot/selfdrive/controls/tests/test_lane_model_speed.py
+          openpilot/selfdrive/controls/tests/test_lane_model_speed_planner.py
+
   git_update:
     name: Git update lifecycle
     runs-on: ubuntu-24.04
@@ -35,7 +106,7 @@ jobs:
           bash -n launch_chffrplus.sh
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/common/tests openpilot/common/tests/test_repo_update.py
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/selfdrive/carrot/server/tests openpilot/selfdrive/carrot/server/tests/test_auto_update.py openpilot/selfdrive/carrot/server/tests/test_git_config.py
-          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/tests openpilot/system/tests/test_launch_order.py
+          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/tests openpilot/system/tests/test_launch_order.py openpilot/system/tests/test_runtime_helper_imports.py openpilot/system/tests/test_runtime_python_install.py
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/updated/tests openpilot/system/updated/tests/test_process.py
 
   build_release:
@@ -48,18 +119,163 @@ jobs:
       - run: ./tools/op.sh setup
       - name: Build openpilot
         run: scons
-      - name: Check model, monitoring and Bluetooth integration
+      - name: Execute the SCons-built internal model and camera warps
+        run: SEND_RAW_PRED=1 python tools/modeld/check_internal_model.py openpilot/selfdrive/modeld/models/driving_tinygrad.pkl
+      - name: Check native offline cloud boundaries and C3 modem routing
+        env:
+          NATIVE_DEVICE_TESTS: '1'
+        run: >-
+          python -m pytest -o addopts='' -q
+          openpilot/system/tests/test_comma_connect_native.py
+          openpilot/system/tests/test_c3_modem.py
+          openpilot/system/athena/tests/test_registration.py
+      - name: Check Tesla stop solver, gesture and shared defaults
+        run: |
+          python -c "import openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc"
+          python -m pytest -o addopts='' -q \
+            openpilot/selfdrive/controls/tests/test_tesla_traffic_stop_integration.py \
+            openpilot/selfdrive/car/tests/test_tesla_three_finger.py \
+            openpilot/selfdrive/controls/tests/test_lateral_startup_control.py \
+            openpilot/selfdrive/controls/tests/test_controlsd_publish.py \
+            openpilot/common/tests/test_params.py::test_always_lateral_manager_preserves_existing_default_and_saved_choice
+      - name: PR580 startup and restored longitudinal control
         run: |
           python -m pytest -o addopts='' -q \
+            openpilot/system/tests/test_build_cache.py \
+            openpilot/system/tests/test_rebuild_cleanup.py \
+            openpilot/selfdrive/carrot/tests/test_t_follow.py \
+            openpilot/selfdrive/controls/tests/test_longitudinal_preview.py \
+            openpilot/selfdrive/controls/tests/test_longitudinal_preview_release.py \
+            openpilot/selfdrive/controls/tests/test_longitudinal_gap_recovery.py \
+            openpilot/selfdrive/controls/tests/test_longitudinal_braking_gap.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_stock_cruise_adopt.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_camera_set_speed_sync.py
+      - name: Bosch provider replay regression tests
+        run: |
+          python -m pytest -o addopts='' -q \
+            opendbc_repo/opendbc/car/hyundai/tests/test_radar.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_bosch_mature_retention.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_bosch_camera_extended.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_bosch_mirror_birth.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_bosch_mirror_m3.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_bosch_road_edge.py
+      - name: Check temporary navigation destinations and native Params
+        run: >-
+          python -m pytest -o addopts='' -q
+          openpilot/common/tests/test_params.py::TestParams::test_temporary_navigation_destination_lifecycle
+          openpilot/selfdrive/navigation/tests/test_route_engine.py
+          openpilot/selfdrive/navigation/tests/test_mapbox_tiles.py
+          openpilot/selfdrive/navigation/tests/test_vehicle_navi_route.py
+          openpilot/selfdrive/carrot/tests/test_waze_mapbox_navigation.py
+          openpilot/selfdrive/carrot/tests/test_carrot_serv_native_params.py
+          openpilot/selfdrive/carrot/tests/test_external_navigation_priority.py
+          openpilot/selfdrive/carrot/tests/test_route_turn_preview.py
+          openpilot/selfdrive/carrot/tests/test_route_geometry.py
+          openpilot/selfdrive/carrot/tests/test_carrot_navi_route_bridge.py
+          openpilot/selfdrive/carrot/server/tests/test_navigation_map.py
+          openpilot/selfdrive/navd/tests/test_instruction_serialization.py
+      - name: Check passive camera SOF diagnostics
+        run: openpilot/system/camerad/test/test_camera_event_timing
+      - name: Check Hyundai navigation and lever features and RAV4 ARS integration
+        run: >-
+          python -m pytest -o addopts='' -q
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_speedcam.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_section_average.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_speed_camera.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_canfd_basic_signals.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_rear_gap.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_navi_curve_junction.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_navi_adasis_turn.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_speed_camera_control.py
+          openpilot/selfdrive/carrot/tests/test_cluster_live.py
+          openpilot/selfdrive/ui/tests/test_carrot_hud_renderer.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_ev4_navi.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_ev4_rx_dbc.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_lane_fields.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_common_navi_tbt.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_canfd_tbt_variant.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_stub.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_profile_4b8.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_blink_hold.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_blinker_stalks.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_ccnc_cluster.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_pv5_stock_cluster_lanes.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_carstate_buttons.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_hda2_scc_topology.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_steering_mode.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_ev_mode.py
+          openpilot/selfdrive/car/tests/test_camera_scc_steering_intent.py
+          opendbc_repo/opendbc/car/toyota/tests/test_ars510_carrot.py
+          opendbc_repo/opendbc/car/toyota/tests/test_ars510_display.py
+          opendbc_repo/opendbc/car/toyota/tests/test_ars510_decoder_fixes.py
+          openpilot/selfdrive/car/tests/test_toyota_pcm_mode0.py
+          openpilot/selfdrive/carrot/tests/test_radar_forced_scc_gate.py
+          openpilot/selfdrive/carrot/tests/test_radar_display_flip.py
+          openpilot/selfdrive/carrot/tests/test_radarcan_process.py
+          openpilot/selfdrive/carrot/tests/test_rav4_radar_slowdown.py
+          openpilot/selfdrive/controls/tests/test_desire_helper_stalk.py
+          openpilot/selfdrive/controls/tests/test_lever_forced_turn.py
+          openpilot/selfdrive/ui/tests/test_radar_display.py
+      - name: Check coherent OS04C10 exposure updates
+        run: openpilot/system/camerad/test/test_os04c10_exposure
+      - name: Check UI geometry and rendering regressions
+        run: >-
+          python -m pytest -o addopts='' -q
+          openpilot/selfdrive/ui/tests/test_path_geometry.py
+          openpilot/selfdrive/ui/tests/test_carrot_model_renderer.py
+          openpilot/selfdrive/ui/tests/test_carrot_model_renderer_lane_visibility.py
+          openpilot/selfdrive/ui/tests/test_render_diagnostics.py
+          openpilot/selfdrive/ui/tests/test_text_draw_offsets.py
+          openpilot/selfdrive/ui/tests/test_ui_render_costs.py
+          openpilot/common/tests/test_display_scheduling.py
+          openpilot/system/tests/test_camera_cpu_placement.py
+          openpilot/selfdrive/ui/tests/test_carrot_ui_sched.py
+      # Keep forked replay workers separate from threaded model artifact tests.
+      - name: Check radar replay worker integration
+        timeout-minutes: 4
+        run: >-
+          python -m pytest -o addopts='' -o faulthandler_timeout=60 -vv -s
+          openpilot/selfdrive/controls/tests/test_leads.py
+      - name: Check model, monitoring and Bluetooth integration
+        timeout-minutes: 4
+        run: |
+          python -m pytest -o addopts='' -o faulthandler_timeout=60 -vv \
+            openpilot/common/tests/test_egpu_diagnostics.py \
             openpilot/selfdrive/monitoring/test_monitoring.py \
+            openpilot/selfdrive/monitoring/test_dm2.py \
+            openpilot/selfdrive/monitoring/test_dm2d.py \
+            openpilot/selfdrive/monitoring/test_dm2_cadence.py \
+            openpilot/selfdrive/monitoring/test_dm2_context.py \
+            openpilot/selfdrive/monitoring/test_parked_reset.py \
+            openpilot/selfdrive/monitoring/test_steering_touch.py \
             openpilot/selfdrive/modeld/tests/test_big_model.py \
+            openpilot/selfdrive/modeld/tests/test_big_model_delivery.py \
+            openpilot/selfdrive/modeld/tests/test_big_model_startup.py \
             openpilot/selfdrive/modeld/tests/test_precompiled_model.py \
             openpilot/selfdrive/modeld/tests/test_precompiled_runner.py \
+            openpilot/selfdrive/modeld/tests/test_egpu_worker_progress.py \
+            openpilot/selfdrive/modeld/tests/test_egpu_startup_retry.py \
+            openpilot/selfdrive/modeld/tests/test_precompiled_validation.py \
+            openpilot/system/tests/test_model_build_cache.py \
+            openpilot/system/tests/test_proclog_smaps.py \
+            openpilot/system/tests/test_memory_trace.py \
+            openpilot/system/tests/test_panda_firmware_version.py \
             openpilot/selfdrive/modeld/tests/test_generic_model_runtime.py \
             openpilot/selfdrive/modeld/tests/test_dmonitoring_artifact.py \
             openpilot/selfdrive/modeld/tests/test_camera_sync.py \
+            openpilot/selfdrive/carrot/tests/test_radarcan_process.py \
+            openpilot/selfdrive/carrot/tests/test_radar_can_batch.py \
+            openpilot/selfdrive/carrot/tests/test_radar_cutout_fast_path.py \
+            openpilot/selfdrive/carrot/tests/test_cluster_performance_safeguards.py \
+            openpilot/selfdrive/carrot/tests/test_cluster_autorun.py \
             openpilot/selfdrive/carrot/bluetooth/tests \
+            tools/carrot_b1 \
             openpilot/selfdrive/car/tests/test_carrot_cruise_buttons.py \
+            openpilot/selfdrive/car/tests/test_cruise_timing.py \
+            opendbc_repo/opendbc/car/volkswagen/tests/test_carstate_buttons.py \
+            opendbc_repo/opendbc/car/volkswagen/tests/test_volkswagen.py::test_golf_mk7_wheel_speed_update \
+            opendbc_repo/opendbc/car/hyundai/tests/test_stopping.py \
+            opendbc_repo/opendbc/car/hyundai/tests/test_jerk.py \
             openpilot/selfdrive/controls/tests/test_desire_helper.py \
             openpilot/system/tests/test_c3_agnos_manifest.py
 
@@ -71,4 +287,4 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - run: node --test openpilot/selfdrive/carrot/web/tests/bluetooth_mapping.test.mjs openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs
+      - run: node --test openpilot/selfdrive/carrot/web/tests/bluetooth_mapping.test.mjs openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs openpilot/selfdrive/carrot/web/tests/viewport_keyboard.test.mjs openpilot/selfdrive/carrot/web/tests/settings_parent_navigation.test.mjs openpilot/selfdrive/carrot/web/tests/settings_units.test.mjs

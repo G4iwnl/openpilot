@@ -27,21 +27,21 @@
       "kind": "bundle",
       "source": "src/entries/settings.js",
       "path": "js/generated/settings.js",
-      "hash": "335bf58a3ba21447508814ffefcaf5b990a0bee1380aea2ed1e696dff6199719"
+      "hash": "ec80860a6f9a90b32d160c33ed050f8155749a7ff0ca956ad08f9f7f98432ee3"
     },
     {
       "id": "tools.runtime",
       "kind": "bundle",
       "source": "src/entries/tools.js",
       "path": "js/generated/tools.js",
-      "hash": "72ec0999692befbd9eabdef680bb0476f298d944b1979f4bc8e1d7281c3bf8de"
+      "hash": "e198350fdd341e1a6c255035320dfa76eda4234370ddf95b50b7fe69c00eeaa2"
     },
     {
       "id": "logs.runtime",
       "kind": "bundle",
       "source": "src/entries/logs.js",
       "path": "js/generated/logs.js",
-      "hash": "995159c26eecdf96c576073f7955715616ffb1eee077098bac6450287c0f6546"
+      "hash": "38a59bc5c0fc9d43d28d8d70dee16d551d5efafb3a6b918a0bcbe252bead1a84"
     },
     {
       "id": "terminal.runtime",
@@ -111,21 +111,21 @@
       "kind": "bundle",
       "source": "src/entries/settings.css",
       "path": "css/generated/settings.css",
-      "hash": "91e867ff0b5ca2fbf122e6ec640a156e204bf7a51dc2b2d42108cdec97a61944"
+      "hash": "6074b206c40363a00140630163307020182586403ecd5081189bcb0c0370e74f"
     },
     {
       "id": "tools.styles",
       "kind": "bundle",
       "source": "src/entries/tools.css",
       "path": "css/generated/tools.css",
-      "hash": "e4751315a69c491c5b45109ba25bf522c019305d0465d7e947cd2095a11837ee"
+      "hash": "19804cc8f092e733e62641a26da2c92d047525e4c227002779655906fa489e1b"
     },
     {
       "id": "logs.styles",
       "kind": "bundle",
       "source": "src/entries/logs.css",
       "path": "css/generated/logs.css",
-      "hash": "eeceb996bbf53ffc68301c20d7a0aba56d2b09475e53328369f63f86dab08793"
+      "hash": "5d786565ff010c54fb480742cef135017960416a72a99c37c55fa791d293a893"
     },
     {
       "id": "terminal.styles",

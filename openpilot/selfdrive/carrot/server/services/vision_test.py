@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from openpilot.selfdrive.monitoring.config import carrot_vision_enabled
+
 
 REPO_ROOT = Path("/data/openpilot")
 STATE_PATH = Path("/tmp/carrot-vision-test-state.json")
@@ -136,12 +138,12 @@ def get_status() -> dict[str, Any]:
   try:
     params = _params()
     device = {
-      "disable_dm": int(params.get_int("DisableDM")),
+      "carrot_vision_enabled": int(carrot_vision_enabled(params)),
       "is_offroad": bool(params.get_bool("IsOffroad")),
       "is_onroad": bool(params.get_bool("IsOnroad")),
     }
   except Exception:
-    device = {"disable_dm": None, "is_offroad": None, "is_onroad": None}
+    device = {"carrot_vision_enabled": None, "is_offroad": None, "is_onroad": None}
   return {
     **state,
     "status": status if runner_alive or status == "error" else "stopped",

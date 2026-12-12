@@ -4,6 +4,18 @@ msgstr ""
 "Language: zh-CHS\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "BRAKE! Tesla CAN Red Light"
+msgstr "请刹车！特斯拉 CAN 红灯"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Stopping Distance May Be Insufficient"
+msgstr "剩余距离可能不足以停车"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Tesla CAN Traffic Signal Lost or Inconsistent"
+msgstr "特斯拉 CAN 信号灯数据丢失或不一致"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid " Steering torque response calibration is complete."
 msgstr " 转向扭矩响应校准完成。"
@@ -1499,3 +1511,19 @@ msgstr "检测到"
 #: openpilot/selfdrive/ui/mici/onroad/vision_renderer.py
 msgid "NO DETECTION"
 msgstr "未检测到"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Error: Enable CameraSCC"
+msgstr "CAN 错误：请启用 CameraSCC"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC detected on camera bus"
+msgstr "在摄像头总线上检测到 SCC 信号"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Reboot to Apply Update"
+msgstr "请重启设备以应用更新"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Park safely before rebooting your device"
+msgstr "请安全停车后再重启设备"

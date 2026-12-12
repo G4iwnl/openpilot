@@ -1,6 +1,9 @@
 import re
+import time
 import unittest
+from unittest.mock import patch
 
+from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.selected_car import get_selected_car_platform
@@ -52,6 +55,74 @@ PLATFORM_TO_CAR = {
 
 
 class TestTeslaFingerprint(unittest.TestCase):
+  def test_hw4_gen2_fingerprint_sets_flags_and_safety(self):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[CANBUS.party][0x1E5] = 8
+    fingerprint[CANBUS.vehicle][0x40A] = 8
+    fingerprint[CANBUS.autopilot_party][0x399] = 8
+    fingerprint[CANBUS.vehicle][0x3F5] = 8
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_Y, fingerprint, [], False, False, False)
+    self.assertTrue(CP.flags & TeslaFlags.HW4_GEN2)
+    self.assertTrue(CP.flags & TeslaFlags.HW4_GEN2_VEHICLE_BUS)
+    self.assertTrue(CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.HW4_GEN2)
+
+  def test_hw4_gen2_required_carstate_messages(self):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[CANBUS.party][0x1E5] = 8
+    fingerprint[CANBUS.vehicle][0x40A] = 8
+    fingerprint[CANBUS.autopilot_party][0x399] = 8
+    fingerprint[CANBUS.vehicle][0x3F5] = 8
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_Y, fingerprint, [], False, False, False)
+    car_state = CarState(CP)
+    parsers = CarState.get_can_parsers(CP)
+
+    self.assertIn(0x399, parsers[Bus.ap_party].message_states)
+    self.assertIn(0x39B, parsers[Bus.ap_party].message_states)
+    self.assertIn(0x1E5, parsers[Bus.party].message_states)
+    self.assertIn(0x3F5, parsers[Bus.adas].message_states)
+    self.assertIn(0x40A, parsers[Bus.adas].message_states)
+    self.assertNotIn(Bus.body, parsers)
+    self.assertNotIn("UI_status2", parsers[Bus.adas].vl)
+    self.assertNotIn("DAS_autoLaneChangeState", parsers[Bus.ap_party].vl["DAS_status_399"])
+
+    parsers[Bus.party].vl["VehicleStatus"]["allDoorsClosed"] = 1
+    parsers[Bus.adas].vl["ID3F5VCFRONT_lighting"]["VCFRONT_indicatorLeftRequest"] = 1
+    parsers[Bus.adas].vl["ID3F5VCFRONT_lighting"]["VCFRONT_indicatorRightRequest"] = 0
+    parsers[Bus.adas].vl["SeatBeltStatus"]["driverBuckleStatus"] = 1
+    parsers[Bus.ap_party].vl["DAS_status_399"]["DAS_blindSpotRearLeft"] = 1
+    parsers[Bus.ap_party].vl["DAS_status_399"]["DAS_blindSpotRearRight"] = 0
+
+    # Gen2 DAS settings and control remain on their observed buses.
+    parsers[Bus.party].vl["DAS_settings"]["DAS_autosteerEnabled"] = 1
+    parsers[Bus.ap_party].vl["DAS_control"]["DAS_aebEvent"] = 1
+
+    # Legacy status remains available to the unchanged upstream speed-limit and FCW code.
+    legacy_status = parsers[Bus.ap_party].vl["DAS_status"]
+    legacy_status["DAS_fusedSpeedLimit"] = 80
+    parsers[Bus.ap_party].ts_nanos["DAS_status"]["DAS_fusedSpeedLimit"] = 1
+    legacy_status["DAS_forwardCollisionWarning"] = 1
+
+    ret = car_state.update(parsers)
+    self.assertAlmostEqual(ret.speedLimit, 80.0)
+    self.assertTrue(ret.stockFcw)
+    self.assertTrue(ret.stockAeb)
+    self.assertTrue(ret.invalidLkasSetting)
+    self.assertFalse(ret.doorOpen)
+    self.assertTrue(ret.leftBlinker)
+    self.assertFalse(ret.rightBlinker)
+    self.assertFalse(ret.seatbeltUnlatched)
+    self.assertFalse(ret.genericToggle)
+    self.assertTrue(ret.leftBlindspot)
+    self.assertFalse(ret.rightBlindspot)
+
+    parsers[Bus.party].vl["VehicleStatus"]["allDoorsClosed"] = 0
+    ret = car_state.update(parsers)
+    self.assertTrue(ret.doorOpen)
+
+    parsers[Bus.adas].vl["SeatBeltStatus"]["driverBuckleStatus"] = 0
+    ret = car_state.update(parsers)
+    self.assertTrue(ret.seatbeltUnlatched)
+
   def test_model_3_and_y_manual_selection_enables_control(self):
     for candidate in (CAR.TESLA_MODEL_3, CAR.TESLA_MODEL_Y):
       for doc in candidate.config.car_docs:
@@ -80,6 +151,22 @@ class TestTeslaFingerprint(unittest.TestCase):
     ret = car_state.update(can_parsers)
 
     self.assertFalse(ret.vehicleSensorsInvalid)
+
+  def test_low_speed_eac_inhibit_is_not_temporary_fault(self):
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_Y, gen_empty_fingerprint(), [], False, False, False)
+    car_state = CarState(CP)
+    can_parsers = CarState.get_can_parsers(CP)
+    epas = can_parsers[Bus.party].vl["EPAS3S_sysStatus"]
+
+    epas["EPAS3S_eacStatus"] = 0  # EAC_INHIBITED
+    epas["EPAS3S_eacErrorCode"] = 1  # EAC_ERROR_MIN_SPEED
+    ret = car_state.update(can_parsers)
+    self.assertFalse(ret.steerFaultTemporary)
+    self.assertFalse(ret.steerFaultPermanent)
+
+    epas["EPAS3S_eacErrorCode"] = 9  # EAC_ERROR_HIGH_ANGLE_RATE_SAFETY
+    ret = car_state.update(can_parsers)
+    self.assertTrue(ret.steerFaultTemporary)
 
   def test_standstill_uses_esp_not_cruise_state(self):
     CP = CarInterface.get_params(CAR.TESLA_MODEL_Y, gen_empty_fingerprint(), [], False, False, False)
@@ -201,7 +288,9 @@ class TestTeslaFingerprint(unittest.TestCase):
     fingerprint = gen_empty_fingerprint()
     fingerprint[CANBUS.vehicle][0x3DF] = 8
 
-    CP = CarInterface.get_params(CAR.TESLA_MODEL_3, fingerprint, [], True, False, False)
+    with patch("opendbc.car.tesla.interface.Params") as store:
+      store.return_value.get_bool.side_effect = lambda key: key == "TeslaAutoSpeedLimit"
+      CP = CarInterface.get_params(CAR.TESLA_MODEL_3, fingerprint, [], True, False, False)
     assert CP.flags & TeslaFlags.HAS_VEHICLE_BUS
     assert CP.flags & TeslaFlags.AUTO_SPEED_LIMIT
     assert CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.AUTO_SPEED_LIMIT
@@ -215,19 +304,19 @@ class TestTeslaFingerprint(unittest.TestCase):
     assert not (CP.flags & TeslaFlags.AUTO_SPEED_LIMIT)
     assert not (CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.AUTO_SPEED_LIMIT)
 
-  def test_speed_limit_normalizes_display_units(self):
+  def test_speed_limit_is_kph_independent_of_display_units(self):
     CP = CarInterface.get_params(CAR.TESLA_MODEL_3, gen_empty_fingerprint(), [], False, False, False)
     car_state = CarState(CP)
     can_parsers = CarState.get_can_parsers(CP)
-    for units, speed_limit, unit_to_ms in ((1, 100, CV.KPH_TO_MS), (0, 65, CV.MPH_TO_MS)):
+    for units, speed_limit in ((1, 100), (0, 65)):
       with self.subTest(units=units):
         can_parsers[Bus.party].vl["DI_state"]["DI_speedUnits"] = units
         can_parsers[Bus.ap_party].vl["DAS_status"]["DAS_fusedSpeedLimit"] = speed_limit
         can_parsers[Bus.ap_party].ts_nanos["DAS_status"]["DAS_fusedSpeedLimit"] = 2_000_000_000
 
         ret = car_state.update(can_parsers)
-        self.assertAlmostEqual(ret.speedLimit, speed_limit * unit_to_ms * CV.MS_TO_KPH, places=5)
-        self.assertAlmostEqual(car_state.tesla_speed_limit_target, speed_limit * unit_to_ms)
+        self.assertAlmostEqual(ret.speedLimit, speed_limit, places=5)
+        self.assertAlmostEqual(car_state.tesla_speed_limit_target, speed_limit * CV.KPH_TO_MS)
         self.assertTrue(car_state.tesla_speed_limit_target_valid)
 
     for speed_limit, timestamp in ((0, 2_000_000_000), (155, 2_000_000_000), (65, 0)):
@@ -244,12 +333,12 @@ class TestTeslaFingerprint(unittest.TestCase):
     car_state = CarState(CP)
     can_parsers = CarState.get_can_parsers(CP)
 
-    self.assertIn(0x25A, can_parsers[Bus.adas].addresses)
-    tpms = can_parsers[Bus.adas].vl["VCSEC_TPMSDisplay"]
-    tpms["VCSEC_TPMSDisplayPressureFL"] = 2.575
-    tpms["VCSEC_TPMSDisplayPressureFR"] = 2.725
-    tpms["VCSEC_TPMSDisplayPressureRL"] = 2.625
-    tpms["VCSEC_TPMSDisplayPressureRR"] = 2.650
+    self.assertIn(0x25A, can_parsers[Bus.body].addresses)
+    tpms = {"VCSEC_TPMSDisplayPressureFL": 2.575, "VCSEC_TPMSDisplayPressureFR": 2.725,
+            "VCSEC_TPMSDisplayPressureRL": 2.625, "VCSEC_TPMSDisplayPressureRR": 2.650}
+    packer = CANPacker("tesla_modely_hw4_perception")
+    now = time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+    can_parsers[Bus.body].update([(now, [packer.make_can_msg("VCSEC_TPMSDisplay", CANBUS.vehicle, tpms)])])
 
     ret = car_state.update(can_parsers)
     self.assertAlmostEqual(ret.tpms.fl, 37.3, places=1)
@@ -258,4 +347,5 @@ class TestTeslaFingerprint(unittest.TestCase):
     self.assertAlmostEqual(ret.tpms.rr, 38.4, places=1)
 
     tpms["VCSEC_TPMSDisplayPressureFR"] = 6.375
+    can_parsers[Bus.body].update([(now, [packer.make_can_msg("VCSEC_TPMSDisplay", CANBUS.vehicle, tpms)])])
     self.assertEqual(car_state.update(can_parsers).tpms.fr, 0.0)

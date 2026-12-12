@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import math
 import statistics
+
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from openpilot.selfdrive.carrot.radar_motion import native
 
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   ModelPathProjection,
@@ -184,6 +187,7 @@ class TrajectoryCutInEstimate:
   paired_inward_motion_supported: bool = False
   entry_withdrawn: bool = False
   paired_body_entry: bool = False
+  stationary_pair_alias: bool = False
 
   @property
   def identity(self) -> tuple[str, int, int]:
@@ -245,25 +249,27 @@ def _values_since(
   return tuple(value for value in observations if value.time_s >= start_s)
 
 
-def _median_slope(
+def _median_slope_python(
   observations: Sequence[_Observation],
   attribute: str,
   window_s: float,
 ) -> float:
   values = _values_since(observations, window_s)
+  # Read each attribute once rather than twice for every historical pair.
+  samples = tuple((value.time_s, getattr(value, attribute)) for value in values)
   slopes = []
-  for index, first in enumerate(values):
-    for second in values[index + 1:]:
-      dt = second.time_s - first.time_s
+  for index, (first_time, first_value) in enumerate(samples):
+    for second_time, second_value in samples[index + 1:]:
+      dt = second_time - first_time
       if dt < 0.10:
         continue
       slopes.append(
-        (getattr(second, attribute) - getattr(first, attribute)) / dt
+        (second_value - first_value) / dt
       )
   return float(statistics.median(slopes)) if slopes else 0.0
 
 
-def _motion_metrics(
+def _motion_metrics_python(
   observations: Sequence[_Observation],
   window_s: float = LONG_MOTION_WINDOW_S,
   attribute: str = "d_path",
@@ -272,7 +278,7 @@ def _motion_metrics(
   if len(values) < 2:
     return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False
 
-  d_path_rate = _median_slope(values, attribute, window_s)
+  d_path_rate = _median_slope_python(values, attribute, window_s)
   current_side = math.copysign(1.0, getattr(values[-1], attribute) or getattr(values[0], attribute) or 1.0)
   inward_rate = max(0.0, -current_side * d_path_rate)
   start_count = min(3, max(1, len(values) // 3))
@@ -311,26 +317,65 @@ def _motion_metrics(
   )
 
 
+def _median_slope(observations, attribute, window_s):
+  if native.motion is not None:
+    result = native.motion(observations, window_s, attribute, False)
+    if result is not None:
+      return result
+  return _median_slope_python(observations, attribute, window_s)
+
+
+def _motion_metrics(observations, window_s=LONG_MOTION_WINDOW_S, attribute="d_path"):
+  if native.motion is not None:
+    result = native.motion(observations, window_s, attribute, True, JITTER_MIN_TRAVEL_M, JITTER_MIN_NET_FRACTION)
+    if result is not None:
+      return result
+  return _motion_metrics_python(observations, window_s, attribute)
+
+
+@dataclass(frozen=True)
+class _VisionSupportLead:
+  probability: float
+  d_rel: float
+  y_rel: float
+  v_lead: float
+  x_std: float
+  y_std: float
+  v_std: float
+
+
 def _vision_supports(
   point: RadarPointSnapshot,
   model: Any,
+  prepared: dict[int, _VisionSupportLead],
   *,
   precise: bool = False,
 ) -> bool:
-  for lead in getattr(model, "leadsV3", ()):
-    probability = _finite(getattr(lead, "prob", 0.0))
-    if probability < (0.90 if precise else 0.35):
+  for index, raw in enumerate(getattr(model, "leadsV3", ())):
+    lead = prepared.get(index)
+    if lead is None:
+      probability = _finite(getattr(raw, "prob", 0.0))
+      if probability < (0.90 if precise else 0.35):
+        continue
+      # Decode only when the original association would read these fields.
+      # The cache belongs to one update, never to the persistent track history.
+      lead = prepared[index] = _VisionSupportLead(
+        probability,
+        _finite(getattr(raw, "x", (0.0,))[0]) - RADAR_TO_CAMERA_M,
+        -_finite(getattr(raw, "y", (0.0,))[0]),
+        # Missing/nonfinite speed retains the per-radar-point fallback below.
+        _finite(getattr(raw, "v", (math.nan,))[0], math.nan),
+        max(1.0, _finite(getattr(raw, "xStd", (1.0,))[0], 1.0)),
+        max(0.5, _finite(getattr(raw, "yStd", (0.5,))[0], 0.5)),
+        max(1.0, _finite(getattr(raw, "vStd", (1.0,))[0], 1.0)),
+      )
+    if lead.probability < (0.90 if precise else 0.35):
       continue
-    d_rel = _finite(getattr(lead, "x", (0.0,))[0]) - RADAR_TO_CAMERA_M
-    y_rel = -_finite(getattr(lead, "y", (0.0,))[0])
-    v_lead = _finite(getattr(lead, "v", (point.v_lead,))[0], point.v_lead)
-    x_std = max(1.0, _finite(getattr(lead, "xStd", (1.0,))[0], 1.0))
-    y_std = max(0.5, _finite(getattr(lead, "yStd", (0.5,))[0], 0.5))
-    v_std = max(1.0, _finite(getattr(lead, "vStd", (1.0,))[0], 1.0))
+    v_lead = lead.v_lead if math.isfinite(lead.v_lead) else point.v_lead
     if (
-      abs(point.d_rel - d_rel) <= max(4.0, 0.20 * point.d_rel, 0.0 if precise else 2.0 * x_std)
-      and abs(point.y_rel - y_rel) <= (1.5 if precise else max(1.5, 2.0 * y_std))
-      and abs(point.v_lead - v_lead) <= max(5.0, 2.0 * v_std)
+      abs(point.d_rel - lead.d_rel) <= max(4.0, 0.20 * point.d_rel, 0.0 if precise else 2.0 * lead.x_std)
+      and abs(point.y_rel - lead.y_rel) <= (1.5 if precise else max(1.5, 2.0 * lead.y_std))
+      and abs(point.v_lead - v_lead) <= max(5.0, 2.0 * lead.v_std)
     ):
       return True
   return False
@@ -500,6 +545,7 @@ class TrajectoryCutInDetector:
 
     matches = cross_sensor_matches or {}
     vision = vision_lead_from_model(model)
+    support_leads: dict[int, _VisionSupportLead] = {}
     lane_probs = tuple(getattr(model, "laneLineProbs", ()))
     lane_path_supported = len(lane_probs) < 3 or max(lane_probs[1:3]) >= 0.75
     seen: set[tuple[str, int]] = set()
@@ -604,6 +650,13 @@ class TrajectoryCutInDetector:
         state.observations.popleft()
       state.last_seen_s = time_s
 
+      # The paired-front checks below share the same unmodified history.
+      front_motion = (
+        _motion_metrics(state.front_observations)
+        if point.source.startswith("corner") and cross_sensor_point is not None
+        else None
+      )
+
       history_s = (
         state.observations[-1].time_s - state.observations[0].time_s
         if len(state.observations) >= 2 else 0.0
@@ -688,7 +741,7 @@ class TrajectoryCutInDetector:
         else None
       )
 
-      vision_supported = _vision_supports(point, model)
+      vision_supported = _vision_supports(point, model, support_leads)
       cross_sensor_supported = cross_sensor_point is not None
       paired_front_overlap = (
         point.source.startswith("corner")
@@ -749,6 +802,33 @@ class TrajectoryCutInDetector:
         and reported_inward >= MIN_INWARD_RATE_MPS
         and abs(reported_inward - inward_rate) <= 0.50
       )
+      # A close entrant can be well established by both radars before the
+      # camera switches from the original lead. Require the moving front
+      # return to independently converge beyond its lateral noise floor and
+      # both bodies to remain ahead at the corner's forecast crossing.
+      radar_pair_entry = False
+      if (
+        paired_inward_motion and point.measured and cross_sensor_point.measured
+        and point.v_rel < 0.0 and point.d_rel <= CROSS_SENSOR_SLOT_HANDOFF_MAX_DREL_M
+        and cross_sensor_point.v_lead > MIN_MOVING_VLEAD_MPS
+        and side * front_projection.d_path > 0.0
+        and time_to_overlap_s is not None and 0.0 < time_to_overlap_s <= 1.90
+        and point.d_rel + min(relative_path_speed, recent_v_rel_min) * time_to_overlap_s > 0.5
+        and cross_sensor_point.d_rel + cross_sensor_point.v_rel * time_to_overlap_s > 0.5
+        and state.front_observations[-1].time_s - state.front_observations[0].time_s >= 0.50
+      ):
+        _, front_rate, front_progress, _, front_net, front_direction, _ = front_motion
+        # A shared shift of the predicted path affects both dPath histories.
+        # Check actual lateral displacement of each body return as well.
+        _, _, corner_body_progress, _, _, _, _ = _motion_metrics(state.observations, MAX_HISTORY_S, "y_rel")
+        _, _, front_body_progress, _, _, _, _ = _motion_metrics(state.front_observations, MAX_HISTORY_S, "y_rel")
+        radar_pair_entry = (
+          min(corner_body_progress, front_body_progress) >= TARGET_HALF_WIDTH_M
+          and front_progress >= front_lateral_noise_floor_m(cross_sensor_point.d_rel)
+          and front_net >= 0.65 and front_direction >= 0.85
+          and front_rate >= MIN_INWARD_RATE_MPS
+          and _reported_inward_speed(cross_sensor_point, front_projection, yaw_rate_rad_s) >= MIN_INWARD_RATE_MPS
+        )
       independent_motion_support = (
         paired_inward_motion
         and _vision_brackets_pair(point, cross_sensor_point, vision, primary_lead, path)
@@ -776,6 +856,7 @@ class TrajectoryCutInDetector:
         >= PAIRED_OUTER_BODY_RANGE_CHECK_MIN_ABS_YAW_RATE_RAD_S
         and not vision_supported
         and not paired_inward_motion_supported
+        and not radar_pair_entry
         and not current_overlap
         and abs(cross_sensor_point.y_rel) > 2.15
         and abs(point.d_rel - cross_sensor_point.d_rel)
@@ -783,7 +864,7 @@ class TrajectoryCutInDetector:
       )
       if ambiguous_outer_body_pair:
         state.outer_body_ambiguous_until_s = time_s + CROSS_SENSOR_ALIAS_HOLD_S
-      elif vision_supported or paired_inward_motion_supported or current_overlap or (
+      elif vision_supported or paired_inward_motion_supported or radar_pair_entry or current_overlap or (
         cross_sensor_point is not None
         and abs(cross_sensor_point.y_rel) <= 2.15
       ):
@@ -927,7 +1008,7 @@ class TrajectoryCutInDetector:
         and reported_inward >= 0.10
         and vision is not None and vision.probability >= 0.90
         and (
-          _vision_supports(point, model, precise=True)
+          _vision_supports(point, model, support_leads, precise=True)
           or _vision_brackets_pair(point, cross_sensor_point, vision, primary_lead, path)
         )
       ):
@@ -936,11 +1017,10 @@ class TrajectoryCutInDetector:
         # and rotation-corrected front velocity before overriding that veto.
         _, _, body_progress, _, body_net, body_direction, _ = _motion_metrics(state.observations, attribute="y_rel")
         _, _, front_progress, _, front_net, front_direction, _ = _motion_metrics(state.front_observations, attribute="y_rel")
-        paired_projection = project_to_model_path(path, cross_sensor_point.d_rel, cross_sensor_point.y_rel)
         paired_body_entry = (
           body_progress >= 0.10 and body_net >= 0.65 and body_direction >= 0.80
           and front_progress >= 0.20 and front_net >= 0.50 and front_direction >= 0.75
-          and _reported_inward_speed(cross_sensor_point, paired_projection, yaw_rate_rad_s) >= 0.10
+          and _reported_inward_speed(cross_sensor_point, front_projection, yaw_rate_rad_s) >= 0.10
         )
       jitter_override = (
         paired_body_entry
@@ -1103,7 +1183,7 @@ class TrajectoryCutInDetector:
         and (
           not point.source.startswith("corner")
           or point.d_rel <= 8.0
-          or _vision_supports(point, model, precise=True)
+          or _vision_supports(point, model, support_leads, precise=True)
           or abs(point.y_rel) <= 1.0
           or lane_path_supported
         )
@@ -1204,17 +1284,15 @@ class TrajectoryCutInDetector:
       # motion; an inner body reflection inside the 2.15 m allowance is not
       # sufficient evidence that an otherwise parallel vehicle is entering.
       paired_front_entry_ahead = False
+      stationary_pair_alias = False
       if point.source.startswith("corner") and cross_sensor_point is not None:
-        front_projection = project_to_model_path(
-          path, cross_sensor_point.d_rel, cross_sensor_point.y_rel,
-        )
         front_inward = _reported_inward_speed(
           cross_sensor_point, front_projection, yaw_rate_rad_s,
         )
         # Front velocity is often heavily filtered. Its own position history
         # can corroborate entry once displacement exceeds the range-dependent
         # lateral noise floor; corner history alone cannot supply this vote.
-        front_rate, _, front_progress, _, _, front_direction, _ = _motion_metrics(state.front_observations)
+        front_rate, _, front_progress, _, _, front_direction, _ = front_motion
         if (
           len(state.front_observations) >= 3
           and front_progress >= 0.75 * front_lateral_noise_floor_m(cross_sensor_point.d_rel)
@@ -1230,6 +1308,22 @@ class TrajectoryCutInDetector:
             front_entry_s <= horizon_s
             and cross_sensor_point.d_rel + cross_sensor_point.v_rel * front_entry_s > 0.5
           )
+        # A stationary roadside return can jump between body facets in the
+        # corner position history. Association confirms an object exists, not
+        # that it is moving inward: do not let that vote override both radars'
+        # motion evidence while both returns remain outside the ego corridor.
+        stationary_pair_alias = (
+          cross_sensor_point.source == "frontRadar"
+          and abs(cross_sensor_point.v_lead) <= MIN_MOVING_VLEAD_MPS
+          and not vision_supported
+          and not current_overlap
+          and not paired_front_overlap
+          and front_clearance > 0.0
+          and front_inward < MIN_INWARD_RATE_MPS
+          and reported_inward < MIN_INWARD_RATE_MPS
+          and inward_rate - reported_inward > 0.75
+        )
+      common_ok = common_ok and not stationary_pair_alias
       paired_entry_ahead = (
         current_overlap
         or (ahead_at_overlap and paired_ahead_at_overlap)
@@ -1313,7 +1407,7 @@ class TrajectoryCutInDetector:
         and (
         front_entry
         if point.source == "frontRadar"
-        else corner_entry or paired_close_entry or close_direct_entry or vision_bracket_supported
+        else corner_entry or paired_close_entry or close_direct_entry or vision_bracket_supported or radar_pair_entry
         )
       )
       cutin_confirmation_s = (
@@ -1367,6 +1461,7 @@ class TrajectoryCutInDetector:
         or not front_curve_motion_supported
         or ambiguous_outer_body_pair
         or passing_before_overlap
+        or stationary_pair_alias
       ):
         # A hold bridges brief radar jitter, but must not resurrect a candidate
         # whose recent physical motion has clearly stopped or reversed.
@@ -1464,6 +1559,7 @@ class TrajectoryCutInDetector:
         or curve_alias
         or not front_curve_motion_supported
         or ambiguous_outer_body_pair
+        or stationary_pair_alias
       ):
         # The planner independently rejects a non-closing risk. Clear it here
         # as well so the validator and published radarState describe the same
@@ -1495,6 +1591,7 @@ class TrajectoryCutInDetector:
         else "side pass before path entry" if passing_before_overlap
         else "close-born rear pass" if close_born_rear_pass
         else "parallel side drift" if paired_parallel_drift
+        else "stationary pair motion disagreement" if stationary_pair_alias
         else "ambiguous outer-body pair" if ambiguous_outer_body_pair
         else "uncorroborated close front" if not close_front_supported
         else "front lateral uncertainty" if not front_motion_supported
@@ -1548,6 +1645,7 @@ class TrajectoryCutInDetector:
         paired_inward_motion_supported=paired_inward_motion_supported,
         entry_withdrawn=entry_withdrawn,
         paired_body_entry=paired_body_entry,
+        stationary_pair_alias=stationary_pair_alias,
       ))
 
     for key, state in tuple(self._tracks.items()):

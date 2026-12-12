@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from opendbc.car.carlog import carlog
 from opendbc.can.dbc import DBC, Signal
+from opendbc.can import native
 
 
 MAX_BAD_COUNTER = 5
@@ -36,6 +37,7 @@ class MessageState:
   ignore_alive: bool = False
   ignore_checksum: bool = False
   ignore_counter: bool = False
+  enforce_size: bool = False  # Opt-in for protocol variants sharing an address.
   frequency: float = 0.0
   timeout_threshold: float = 1e5  # default to 1Hz threshold
   vals: list[float] = field(default_factory=list)
@@ -52,6 +54,8 @@ class MessageState:
       self.last_warning_log_nanos = last_update_nanos
 
   def parse(self, nanos: int, dat: bytes) -> bool:
+    if self.enforce_size and len(dat) != self.size:
+      return False
     tmp_vals: list[float] = [0.0] * len(self.signals)
     checksum_failed = False
     counter_failed = False
@@ -59,10 +63,14 @@ class MessageState:
     if self.first_seen_nanos == 0:
       self.first_seen_nanos = nanos
 
+    decoded = native.raw_values(dat, self.signals) if native.raw_values is not None else None
     for i, sig in enumerate(self.signals):
-      tmp = get_raw_value(dat, sig)
-      if sig.is_signed:
-        tmp -= ((tmp >> (sig.size - 1)) & 0x1) * (1 << sig.size)
+      if decoded is not None:
+        tmp = decoded[i]
+      else:
+        tmp = get_raw_value(dat, sig)
+        if sig.is_signed:
+          tmp -= ((tmp >> (sig.size - 1)) & 0x1) * (1 << sig.size)
 
       if not self.ignore_checksum and sig.calc_checksum is not None:
         expected_checksum = sig.calc_checksum(self.address, sig, bytearray(dat))
@@ -131,10 +139,12 @@ class VLDict(dict):
 
 
 class CANParser:
-  def __init__(self, dbc_name: str, messages: list[tuple[str | int, int]], bus: int):
+  def __init__(self, dbc_name: str, messages: list[tuple[str | int, int]], bus: int, ignore_counter: bool = False,
+               *, dbc_overlay: str | None = None):
     self.dbc_name: str = dbc_name
     self.bus: int = bus
-    self.dbc: DBC = DBC(dbc_name)
+    self.dbc: DBC = DBC(dbc_name, overlay=dbc_overlay) if dbc_overlay is not None else DBC(dbc_name)
+    self.ignore_counter: bool = ignore_counter
 
     self.vl: dict[int | str, dict[str, float]] = VLDict(self)
     self.vl_all: dict[int | str, dict[str, list[float]]] = {}
@@ -145,6 +155,7 @@ class CANParser:
     self.message_states: dict[int, MessageState] = {}
     self.seen_addresses: set[int] = set()
     self.controls_ready = False
+    self._updated_lists: list[list[float]] = []
 
     for name_or_addr, freq in messages:
       if isinstance(name_or_addr, numbers.Number):
@@ -186,7 +197,7 @@ class CANParser:
       size=msg.size,
       signals=list(msg.sigs.values()),
       ignore_alive=freq is not None and math.isnan(freq),
-      ignore_counter=ignore_counter,
+      ignore_counter=ignore_counter or self.ignore_counter,
     )
     state.first_seen_nanos = time.monotonic_ns()  # 등록시 즉시 타임스탬프 설정
     if freq is not None and freq > 0:
@@ -228,9 +239,11 @@ class CANParser:
     if strings and not isinstance(strings[0], list | tuple):
       strings = [strings]
 
-    for addr in self.addresses:
-      for k in self.vl_all[addr]:
-        self.vl_all[addr][k].clear()
+    # Only lists populated by the previous update need clearing. Retain their
+    # identity: vl_all aliases and consumers holding a list see the same clear.
+    for values in self._updated_lists:
+      values.clear()
+    self._updated_lists.clear()
 
     updated_addrs: set[int] = set()
     for entry in strings:
@@ -247,6 +260,8 @@ class CANParser:
         if state is None or len(dat) > 64:
           continue
         if state.parse(t, dat):
+          if address not in updated_addrs:
+            self._updated_lists.extend(state.all_vals)
           updated_addrs.add(address)
           self.dat[address] = bytes(dat)
 

@@ -17,6 +17,7 @@ from openpilot.selfdrive.controls.lib.lateral_planner import LateralPlanner
 import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.carrot.carrot_functions import CarrotPlanner
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
+from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 
 
 LIVE_TRACKS_FALLBACK_TIMEOUT_S = 0.10
@@ -24,8 +25,9 @@ MIN_LONGITUDINAL_PLAN_INTERVAL_NS = 25_000_000
 
 
 def main():
-  # Keep planning off modeld's core so the next inference cannot preempt a plan.
-  config_realtime_process(5, Priority.CTRL_LOW)
+  # Keep planning off camera/model cores and away from card's FIFO53 on core5.
+  # Planner and radarcan share core4/FIFO51; controlsd/selfdrived use core6.
+  config_realtime_process(4, Priority.CTRL_LOW)
 
   cloudlog.info("plannerd is waiting for CarParams")
   params = Params()
@@ -48,7 +50,7 @@ def main():
   longitudinal_planner = LongitudinalPlanner(CP)
   lateral_planner = LateralPlanner(CP, debug=False)
   fast_radar = FastRadarOverlay(
-    front_radar_delay_s=float(CP.radarDelay),
+    front_radar_delay_s=front_radar_distance_delay_s(CP),
   )
   stopping_lead_filter = StoppingLeadFilter()
 
@@ -57,7 +59,7 @@ def main():
   # Hyundai's two inputs wake this serial loop independently; no MPC overlaps.
   sm = messaging.SubMaster(
     ['carControl', 'carState', 'controlsState', 'liveParameters', 'radarState',
-     'liveTracks', 'modelV2', 'selfdriveState', 'carrotMan', 'livePose'],
+     'liveTracks', 'modelV2', 'selfdriveState', 'carrotMan', 'carrotNavi', 'livePose'],
     poll=(['modelV2', 'liveTracks'] if live_tracks_longitudinal else 'modelV2'),
     ignore_avg_freq=['radarState'],
   )

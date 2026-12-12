@@ -9,6 +9,48 @@ import pytest
 from openpilot.common.basedir import BASEDIR
 
 
+@pytest.mark.parametrize('present,success', [(False, True), (True, True), (True, False)])
+def test_selected_egpu_delivery_precedes_build_and_manager(tmp_path, present, success):
+  bash = shutil.which('bash')
+  if bash is None:
+    pytest.skip('bash is unavailable')
+  source = (Path(BASEDIR) / 'launch_chffrplus.sh').read_text(encoding='utf-8')
+  prepare = source[source.index('function prepare_big_model_if_needed {'):source.index('function start_big_model_update {')]
+  launch = source[source.index('function launch {'):]
+  prepare_call = launch.index('  prepare_big_model_if_needed\n')
+  assert prepare_call < launch.index('  invalidate_modeld_build_if_needed\n') < launch.index('run_startup_command ./build.py')
+  assert launch.index('run_startup_command ./build.py') < launch.index('run_startup_command start_manager')
+  # Execute the real shell function. A background delivery would return before
+  # the marker is written, so an old-model startup race fails this test.
+  harness = '''
+set -eu
+export CARROT_BIG_MODEL_STARTUP_FAILED=1
+python3() {
+  if [ "$1" = '-c' ]; then return "$PRESENT_RC"; fi
+  if [ "$*" = '-m openpilot.selfdrive.modeld.big_model --active-sha' ]; then
+    test -f delivery-finished
+    echo selected-sha
+  else
+    test "$*" = '-m openpilot.selfdrive.modeld.big_model --prepare-for-startup --retry-network'
+    sleep 0.1
+    touch delivery-finished
+    return "$DELIVERY_RC"
+  fi
+}
+flock() { test "$1" = /tmp/big_model_update.lock; shift; "$@"; }
+''' + prepare + '''
+prepare_big_model_if_needed
+echo "sha=$BIG_MODEL_SHA"
+echo "failed=${CARROT_BIG_MODEL_STARTUP_FAILED-unset}"
+'''
+  env = {**os.environ, 'PRESENT_RC': str(int(not present)), 'DELIVERY_RC': str(int(not success))}
+  result = subprocess.run([bash, '-c', harness], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=5)
+  assert result.returncode == 0, result.stderr
+  assert result.stdout.splitlines()[-2:] == [f'sha={"selected-sha" if present and success else ""}',
+                                            f'failed={"1" if present and not success else "unset"}']
+  assert (tmp_path / 'delivery-finished').exists() is present
+
+
 def test_git_maintenance_policy_reaches_nested_services(tmp_path: Path) -> None:
   bash = shutil.which("bash")
   if bash is None:
@@ -49,6 +91,7 @@ mkdir -p scripts
 printf 'exit 0\n' > scripts/ensure_params_build.sh
 exec 9>boot.lock
 export CARROT_BOOT_LOCK_FD=9
+run_startup_command() { "$@"; }
 start_carrot_web() {
   command bash -c 'printf "web=%s\n" "${CARROT_WEB_EXTERNAL-unset}"'
   if { true >&9; } 2>/dev/null; then
@@ -75,14 +118,16 @@ def test_recovery_and_agnos_precede_params_build() -> None:
   pythonpath = launch.index('export PYTHONPATH=')
   ssh_access = launch.index("/data/params/d/SshEnabled")
   recovery = launch.index("  start_carrot_recovery", ssh_access)
+  updater_dependency = launch.index("run_startup_command ensure_python_package serial pyserial 1")
   agnos_update = launch.index("    if ! agnos_init; then")
-  dependencies = launch.index("  if ! bootstrap_runtime_dependencies; then")
+  clock_floor = launch.index('python3 "$DIR/openpilot/common/build_time.py"')
+  dependencies = launch.index("  if ! run_startup_command bootstrap_runtime_dependencies; then")
   params_build = launch.index('bash "$DIR/scripts/ensure_params_build.sh"')
   web = launch.index("  start_carrot_web")
-  build = launch.index("    if ! ./build.py; then")
-  manager = launch.index("  start_manager")
+  build = launch.index("    if ! run_startup_command ./build.py; then")
+  manager = launch.index("  if ! run_startup_command start_manager; then")
 
-  assert pythonpath < ssh_access < recovery < agnos_update < dependencies < params_build < web < build < manager
+  assert pythonpath < ssh_access < recovery < updater_dependency < agnos_update < clock_floor < dependencies < params_build < web < build < manager
 
 
 def test_usbpd_kernel_is_supplied_only_by_the_agnos_manifest() -> None:

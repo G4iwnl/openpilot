@@ -171,7 +171,7 @@ function show_agnos_update_failure {
 function agnos_init {
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
-  rm -f /data/scons_cache/config.lock
+  # Cache repair runs under the common cache guard before any Params build.
 
   sudo abctl --set_success
 
@@ -227,7 +227,7 @@ function agnos_init {
       sleep 2
     done
 
-    show_agnos_update_failure "The updater UI stopped three times. No unconfirmed update was installed."
+    show_agnos_update_failure "The automatic updater stopped three times. Check the updater log for the failure."
     return 1
   else
     rm -f "$AGNOS_UPDATE_CONFIRMATION_FILE"
@@ -322,13 +322,19 @@ function invalidate_modeld_build_if_needed {
 
 function prepare_big_model_if_needed {
   BIG_MODEL_SHA=""
+  unset CARROT_BIG_MODEL_STARTUP_FAILED
 
-  # Only local state is consulted on the startup path. Remote model delivery
-  # runs in the background below and must never delay manager startup.
+  # With an attached eGPU, install this checkout's selection before building or
+  # starting modeld. Offline delivery retries here instead of running an old model.
   if ! python3 -c 'from openpilot.selfdrive.modeld.helpers import usbgpu_present; raise SystemExit(0 if usbgpu_present() else 1)' 2>/dev/null; then
     return
   fi
 
+  if ! flock /tmp/big_model_update.lock python3 -m openpilot.selfdrive.modeld.big_model --prepare-for-startup --retry-network; then
+    echo "Selected eGPU model preparation failed; using the internal model this boot."
+    export CARROT_BIG_MODEL_STARTUP_FAILED=1
+    return
+  fi
   BIG_MODEL_SHA="$(python3 -m openpilot.selfdrive.modeld.big_model --active-sha 2>/dev/null || true)"
 
   # Do not reject compilation from a one-shot 12V check here. During ignition
@@ -351,16 +357,16 @@ function start_big_model_update {
       exec 9>"$lock_path"
       flock -n 9 || exit 0
       if command -v ionice >/dev/null 2>&1; then
-        PYTHONUNBUFFERED=1 ionice -c 3 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60
+        PYTHONUNBUFFERED=1 ionice -c 3 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 --retry-network
       else
-        PYTHONUNBUFFERED=1 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60
+        PYTHONUNBUFFERED=1 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 --retry-network
       fi
     ) >> "$log_path" 2>&1 &
   else
     if command -v ionice >/dev/null 2>&1; then
-      PYTHONUNBUFFERED=1 ionice -c 3 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 >> "$log_path" 2>&1 &
+      PYTHONUNBUFFERED=1 ionice -c 3 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 --retry-network >> "$log_path" 2>&1 &
     else
-      PYTHONUNBUFFERED=1 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 >> "$log_path" 2>&1 &
+      PYTHONUNBUFFERED=1 nice -n 10 python3 -m openpilot.selfdrive.modeld.big_model --ensure-if-egpu --network-wait-seconds 60 --retry-network >> "$log_path" 2>&1 &
     fi
   fi
 }
@@ -387,16 +393,267 @@ function invalidate_native_build_if_needed {
   fi
 }
 
+# Clear incremental state and cache together to avoid reusing corrupt outputs.
+# Cleanup success only permits the next build; it does not prove build success.
+# Concurrency protection is provided separately by the common cache guard.
+BUILD_STATE_RESET=0
+
+SCONS_CACHE="${SCONS_CACHE_DIR:-/tmp/scons_cache}"
+if [ -z "${SCONS_CACHE_DIR:-}" ] && [ -f /TICI ]; then
+  SCONS_CACHE="/data/scons_cache"
+fi
+export SCONS_CACHE_DIR="$SCONS_CACHE"
+SCONS_CACHE_GUARD="${SCONS_CACHE}.build.lock"
+
+# Run "$@" holding the SCons cache guard, the flock SConstruct holds for a whole
+# build (also taken by build.py's cache pruning and ensure_params_build.sh).
+# Exits 75 without running anything if a build is using the cache. The guard
+# is opened read-only and is never removed or replaced.
+function with_cache_guard {
+  (
+    if [ -L "$SCONS_CACHE_GUARD" ]; then
+      echo "SCons cache guard must not be a symlink; no cleanup performed" >&2
+      exit 1
+    fi
+    if ! { [ -e "$SCONS_CACHE_GUARD" ] || : >> "$SCONS_CACHE_GUARD"; } || [ ! -f "$SCONS_CACHE_GUARD" ] ||
+       ! exec 8<"$SCONS_CACHE_GUARD"; then
+      echo "Cannot open SCons cache guard; no cleanup performed" >&2
+      exit 1
+    fi
+    if ! flock -n 8; then
+      echo "SCons cache is in use; no cleanup performed" >&2
+      exit 75
+    fi
+    "$@"
+  )
+}
+
+function remove_build_state {
+  local target
+  # The cache is disposable. One created by another user (e.g. `sudo scons`)
+  # cannot be removed as this user, so fall back to sudo before giving up.
+  if ! rm -rf "$DIR/.sconsign.dblite" "$DIR/prebuilt" "$SCONS_CACHE"; then
+    sudo -n rm -rf "$DIR/.sconsign.dblite" "$DIR/prebuilt" "$SCONS_CACHE"
+  fi
+  for target in "$DIR/.sconsign.dblite" "$SCONS_CACHE" "$DIR/prebuilt"; do
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      echo "Build state cleanup incomplete: $target remains" >&2
+      return 1
+    fi
+  done
+}
+
+function reset_build_state {
+  with_cache_guard remove_build_state || return 1
+  BUILD_STATE_RESET=1
+  FORCE_REBUILD=1
+}
+
+# Both a stale config.lock and an inaccessible cache can cause SConsLockFailure.
+# All cache users must follow the same guard protocol. Once this guard is held,
+# no cooperating build is using the cache: remove a leftover config.lock
+# or discard an unusable cache. Builds that bypass the guard are not protected.
+function repair_scons_cache {
+  if [ ! -L "$SCONS_CACHE" ] && [ -e "$SCONS_CACHE/config.lock" ] && ! rm -f "$SCONS_CACHE/config.lock"; then
+    sudo -n rm -f "$SCONS_CACHE/config.lock"
+  fi
+  [ -e "$SCONS_CACHE" ] || [ -L "$SCONS_CACHE" ] || return 0
+  if [ -L "$SCONS_CACHE" ] || [ ! -d "$SCONS_CACHE" ] || [ ! -O "$SCONS_CACHE" ] || [ ! -w "$SCONS_CACHE" ] ||
+     [ ! -x "$SCONS_CACHE" ] || [ -e "$SCONS_CACHE/config.lock" ] ||
+     [ -n "$(find "$SCONS_CACHE" -maxdepth 2 ! -user "$(id -un)" -print -quit 2>/dev/null)" ]; then
+    echo "SCons cache is not usable by $(id -un); removing $SCONS_CACHE"
+    if ! rm -rf "$SCONS_CACHE" 2>/dev/null; then
+      sudo -n rm -rf "$SCONS_CACHE"
+    fi
+    if [ -e "$SCONS_CACHE" ] || [ -L "$SCONS_CACHE" ]; then
+      echo "Cannot remove unusable SCons cache: $SCONS_CACHE" >&2
+      return 1
+    fi
+  fi
+}
+
+function heal_scons_cache {
+  local rc=0
+  with_cache_guard repair_scons_cache || rc=$?
+  if [ "$rc" = 75 ]; then
+    # A cooperating build holds the guard; leave its cache unchanged.
+    echo "SCons cache is in use; repair skipped"
+    return 0
+  fi
+  return "$rc"
+}
+
+# Persist rebuild requests outside the repository so repository cleanup cannot
+# remove them. Request creation must not require a working build environment.
+REBUILD_REQUEST="/data/rebuild_all.request"
+REBUILD_LOG="/data/rebuild_all.last.log"
+# Present from the Params build until the main build finishes. Left behind by a power cut mid-build,
+# whose empty or truncated outputs (e.g. a .so) SCons still treats as up to date.
+BUILD_MARKER="/data/carrot_build.inprogress"
+# Inputs of the last build that finished. A boot whose inputs match only re-checks
+# existing outputs, so it does not arm the marker and a power cut during it costs nothing.
+BUILD_OK_STAMP="/data/carrot_build.ok"
+# C4: the marker of an interrupted build, kept while recovering; its mtime dates the interruption.
+INTERRUPTED_MARKER="/data/carrot_build.interrupted"
+BUILD_INPUT_STAMP=""
+
+# Commit tree, tracked working-tree changes and AGNOS version. Untracked build outputs are excluded.
+function build_input_stamp {
+  (
+    set -o pipefail
+    cd "$DIR" || exit 1
+    tree="$(git rev-parse 'HEAD^{tree}')" && [ -n "$tree" ] || exit 1
+    changes="$(git diff HEAD --binary | sha256sum | cut -c1-64)" || exit 1
+    printf '%s %s %s\n' "$tree" "$changes" "$(cat /VERSION 2>/dev/null)"
+  ) 2>/dev/null
+}
+
+function arm_build_marker {
+  # sync -f so it is on disk before SCons writes outputs.
+  : > "$BUILD_MARKER" && sync -f "$BUILD_MARKER" || echo "Cannot write $BUILD_MARKER; power-loss rebuild disabled"
+}
+
+# Called after a finished build: flush its outputs, record its inputs, then drop the marker.
+function finish_build_marker {
+  local stamp
+  if ! sync; then
+    echo "Cannot flush build outputs; retaining power-loss recovery marker"
+    return 1
+  fi
+  if stamp="$(build_input_stamp)" && [ -n "$stamp" ] && [ "$stamp" = "$BUILD_INPUT_STAMP" ] &&
+     printf '%s\n' "$stamp" > "$BUILD_OK_STAMP.tmp" && sync -f "$BUILD_OK_STAMP.tmp" &&
+     mv -f "$BUILD_OK_STAMP.tmp" "$BUILD_OK_STAMP"; then
+    :
+  else
+    rm -f "$BUILD_OK_STAMP" "$BUILD_OK_STAMP.tmp"
+  fi
+  rm -f "$BUILD_MARKER"
+  sync -f "$(dirname "$BUILD_MARKER")" 2>/dev/null || true
+}
+
+# C4: SCons renames a cache copy into place without fsync, so only entries written
+# after the interrupted build began (and leftover temporary copies) can be partial.
+# Drop those and keep the rest of the cache for the rebuild.
+function prune_interrupted_cache {
+  [ -e "$SCONS_CACHE" ] || [ -L "$SCONS_CACHE" ] || return 0
+  [ -d "$SCONS_CACHE" ] && [ ! -L "$SCONS_CACHE" ] && [ -f "$INTERRUPTED_MARKER" ] || return 1
+  # A clock reset makes the cutoff untrustworthy. Use the full-cache fallback.
+  [ "$(stat -c %Y "$INTERRUPTED_MARKER")" -le "$(date +%s)" ] || return 1
+  find "$SCONS_CACHE" -mindepth 1 ! -type d \( -cnewer "$INTERRUPTED_MARKER" -o -name '*.tmp*' \) -delete || return 1
+  [ -z "$(find "$SCONS_CACHE" -mindepth 1 ! -type d \( -cnewer "$INTERRUPTED_MARKER" -o -name '*.tmp*' \) -print -quit)" ]
+}
+
+function remove_interrupted_build_state {
+  prune_interrupted_cache || return 1
+  rm -rf "$DIR/.sconsign.dblite" "$DIR/prebuilt" || return 1
+  [ ! -e "$DIR/.sconsign.dblite" ] && [ ! -e "$DIR/prebuilt" ] && [ ! -L "$DIR/prebuilt" ]
+}
+
+# Rebuild after a power cut from the trusted part of the cache. Any failure falls
+# back to the full Rebuild All below.
+function recover_interrupted_build {
+  echo "Previous build did not finish (power loss?); rebuilding from the trusted SCons cache"
+  {
+    date
+    # SConstruct cleans its cache directory with the outputs; point that clean at
+    # an empty stand-in so the trusted cache survives.
+    rm -rf "$SCONS_CACHE.clean"
+    if ! (cd "$DIR" && SCONS_CACHE_DIR="$SCONS_CACHE.clean" timeout 600 scons -c); then
+      echo "scons -c failed; requesting full state/cache reset"
+      return 1
+    fi
+    rm -rf "$SCONS_CACHE.clean"
+    if ! with_cache_guard remove_interrupted_build_state; then
+      echo "interrupted-build recovery failed; requesting Rebuild All"
+      return 1
+    fi
+    echo "interrupted-build recovery done: outputs and build state cleared, older cache kept"
+  } > "$REBUILD_LOG" 2>&1
+  BUILD_STATE_RESET=1
+  FORCE_REBUILD=1
+  rm -f "$INTERRUPTED_MARKER"
+}
+
+function consume_rebuild_request {
+  local stamp
+  if [ -f "$BUILD_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
+    # Keep the old marker's mtime to tell which cache entries the interruption may have touched.
+    # Recovery can itself lose power before pruning. Preserve the FIRST cutoff;
+    # replacing it would reclassify the original partial cache entries as old.
+    if [ ! -f "$INTERRUPTED_MARKER" ]; then
+      mv -f "$BUILD_MARKER" "$INTERRUPTED_MARKER" || return 1
+    fi
+  fi
+  if [ -f "$INTERRUPTED_MARKER" ] || [ -f "$REBUILD_REQUEST" ]; then
+    rm -f "$BUILD_OK_STAMP"
+  fi
+  # Armed right before the Params build, unless the inputs match the last finished build.
+  stamp="$(build_input_stamp)"
+  BUILD_INPUT_STAMP="$stamp"
+  if [ -n "$stamp" ] && [ -f "$BUILD_OK_STAMP" ] && [ "$stamp" = "$(cat "$BUILD_OK_STAMP" 2>/dev/null)" ]; then
+    echo "Build inputs match the last finished build; power-loss marker not armed"
+  else
+    arm_build_marker
+  fi
+  if [ -f "$INTERRUPTED_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
+    recover_interrupted_build && return 0
+    echo "interrupted build" > "$REBUILD_REQUEST" || return 1
+  fi
+  rm -f "$INTERRUPTED_MARKER"
+  [ -f "$REBUILD_REQUEST" ] || return 0
+  # Keep the request if cleanup fails or is interrupted. This function never
+  # reboots; successful cleanup consumes it before compilation starts.
+  echo "Rebuild All requested: clearing build outputs, build state and cache"
+  {
+    date
+    # Best effort: removes generated outputs. It must not gate the reset below,
+    # because the environment it needs may be exactly what is broken.
+    if ! (cd "$DIR" && timeout 600 scons -c); then
+      echo "scons -c failed; continuing with state/cache reset"
+    fi
+    if ! reset_build_state; then
+      echo "state/cache reset failed; request retained"
+      return 1
+    fi
+    if ! rm -f "$REBUILD_REQUEST" || [ -e "$REBUILD_REQUEST" ] || [ -L "$REBUILD_REQUEST" ]; then
+      echo "Cannot consume rebuild request; cleanup will need to be retried"
+      return 1
+    fi
+    echo "state/cache reset done (full build still pending)"
+  } > "$REBUILD_LOG" 2>&1
+}
+
 function start_manager {
   # A warm start or a long build can leave the launcher on an isolated CPU.
   # Set the manager's initial mask before Python creates threads or forks:
-  # ordinary services share CPUs 0-5; camera/model/control keep their explicit
-  # affinity overrides. The compiler can still use all eight CPUs separately.
+  # ordinary services inherit CPUs 0-4, leaving CPU 5 out of the default mask.
+  # Dedicated services can override the mask. Builds can still use all eight CPUs.
   if [ -f /AGNOS ]; then
-    taskset -c 0-5 ./manager.py
+    taskset -c 0-4 ./manager.py
   else
     ./manager.py
   fi
+}
+
+function run_startup_command {
+  "$@" 2>&1 | python3 -m openpilot.common.startup_recovery --capture-log /tmp/carrot_startup_failure.log
+  return "${PIPESTATUS[0]}"
+}
+
+function show_startup_failure {
+  local reason="$1"
+  # No build/manager can still hold the checkout when the update button runs.
+  flock -u 9
+  exec 9>&-
+  unset CARROT_BOOT_LOCK_FD
+  export CARROT_STARTUP_RECOVERY=1
+  start_carrot_recovery
+  while true; do
+    python3 "$DIR/openpilot/system/ui/startup_recovery.py" --reason "$reason" --log /tmp/carrot_startup_failure.log
+    echo "Recovery display stopped; checking for a fix without graphics. Web recovery remains on port 6999."
+    python3 -m openpilot.common.startup_recovery --repo "$DIR"
+    sleep 30
+  done
 }
 
 function launch {
@@ -412,6 +669,8 @@ function launch {
     while true; do sleep 1; done
   fi
   export CARROT_BOOT_LOCK_FD=9
+  # The launcher owns startup failure display, including Python import errors.
+  export CARROT_STARTUP_RECOVERY=1
   cleanup_stale_git_lfs_hooks
 
   # Check to see if there's a valid overlay-based update available. Conditions
@@ -470,25 +729,45 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # The updater UI imports TiciLPA through HARDWARE before the full runtime
+    # bootstrap. Its pure-Python serial dependency also works on the old OS.
+    if ! run_startup_command ensure_python_package serial pyserial 1; then
+      show_startup_failure "AGNOS startup dependency pyserial is unavailable"
+    fi
     if ! agnos_init; then
       flock -u 9
       while true; do sleep 1; done
+    fi
+    # Offline wall-clock floor after any OS update, before dependency/bootstrap
+    # or Params SCons work. GPS timed starts only after the main build.
+    if ! run_startup_command python3 "$DIR/openpilot/common/build_time.py"; then
+      show_startup_failure "System clock correction failed before build"
     fi
   fi
 
   # AGNOS must be current before installing its matching offline wheels. SCons
   # imports native dependency modules while building Params, so bootstrap them
   # before the first SCons invocation.
-  if ! bootstrap_runtime_dependencies; then
-    flock -u 9
-    while true; do sleep 1; done
+  if ! run_startup_command bootstrap_runtime_dependencies; then
+    show_startup_failure "Runtime dependency installation failed"
+  fi
+
+  # A Rebuild All request and an unusable SCons cache must be handled before the
+  # Params build, which shares /data/scons_cache; otherwise a failure there would
+  # keep them pending.
+  if ! heal_scons_cache; then
+    show_startup_failure "SCons cache is unusable and could not be removed: /data/scons_cache"
+    return 1
+  fi
+  if ! consume_rebuild_request; then
+    show_startup_failure "Rebuild All cleanup failed; see /data/rebuild_all.last.log"
+    return 1
   fi
 
   # Build Params before any long-running carrot service imports it.
-  if ! bash "$DIR/scripts/ensure_params_build.sh"; then
+  if ! run_startup_command bash "$DIR/scripts/ensure_params_build.sh"; then
     echo "Params registry build failed, not starting openpilot."
-    flock -u 9
-    while true; do sleep 1; done
+    show_startup_failure "Params registry build failed"
   fi
 
   # Export in the parent so manager also knows the external watchdog owns the
@@ -503,9 +782,14 @@ function launch {
 
 
   FORCE_REBUILD=0
+  # A reset before the Params build must still force the full build below.
+  [ "$BUILD_STATE_RESET" = "1" ] && FORCE_REBUILD=1
+  # Accept the pending external model once per real boot, before either backend.
+  flock /tmp/big_model_selection.lock python3 -m openpilot.common.big_model_catalog || exit 1
   prepare_big_model_if_needed
   invalidate_modeld_build_if_needed
   invalidate_native_build_if_needed
+
 
   rm -f openpilot/selfdrive/pandad/*.so
   # write tmux scrollback to a file
@@ -514,10 +798,13 @@ function launch {
   # start manager
   cd openpilot/system/manager
   if [ "$FORCE_REBUILD" = "1" ] || [ ! -f $DIR/prebuilt ]; then
-    if ! ./build.py; then
+    # C4: missing binaries or a reset can force a real build even with unchanged inputs.
+    if [ "$FORCE_REBUILD" = "1" ] && [ ! -f "$BUILD_MARKER" ]; then
+      arm_build_marker
+    fi
+    if ! run_startup_command ./build.py; then
       echo "openpilot build failed, not starting manager."
-      flock -u 9
-      while true; do sleep 1; done
+      show_startup_failure "openpilot build failed"
     fi
     if [ "$FORCE_REBUILD" = "1" ]; then
       mkdir -p "$DIR/openpilot/selfdrive/modeld/models"
@@ -527,13 +814,16 @@ function launch {
       fi
     fi
   fi
+  finish_build_marker
   # Never start driving services if a rebuild left the Params registry stale.
-  if ! python3 "$DIR/openpilot/system/manager/params_check.py"; then
+  if ! run_startup_command python3 "$DIR/openpilot/system/manager/params_check.py"; then
     echo "Native Params still do not match this checkout; not starting manager."
-    return 1
+    show_startup_failure "Native Params do not match this checkout"
   fi
   start_big_model_update
-  start_manager
+  if ! run_startup_command start_manager; then
+    show_startup_failure "Manager failed to start"
+  fi
   # Also release if manager failed before reaching main()/initialization.
   flock -u 9
   exec 9>&-

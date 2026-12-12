@@ -27,21 +27,23 @@ def _param_text(value) -> str:
   return str(value or "").strip()
 
 
-def current_vehicle_brand(params=None) -> str:
-  """Return the opendbc brand for the currently fingerprinted vehicle."""
+def current_vehicle_settings_context(params=None) -> tuple[str, bool]:
+  """Read the fingerprinted brand and active Ray pedal capability together."""
   if params is None:
     from .params import HAS_PARAMS, Params
     if not HAS_PARAMS or Params is None:
-      return ""
+      return "", False
     params = Params()
 
   try:
     cp_bytes = params.get("CarParamsPersistent")
     if cp_bytes:
-      from openpilot.cereal import car, messaging
-      brand = _param_text(messaging.log_from_bytes(cp_bytes, car.CarParams).brand).lower()
-      if brand:
-        return brand
+      from openpilot.cereal import car
+      from opendbc.car.hyundai.values import is_ray_pedal_control
+      with car.CarParams.from_bytes(cp_bytes) as cp:
+        brand = _param_text(cp.brand).lower()
+        if brand:
+          return brand, is_ray_pedal_control(cp)
   except Exception:
     pass
 
@@ -52,8 +54,12 @@ def current_vehicle_brand(params=None) -> str:
   except Exception:
     car_name = ""
   if car_name.startswith(("HYUNDAI", "KIA", "GENESIS")):
-    return "hyundai"
-  return ""
+    return "hyundai", False
+  return "", False
+
+
+def current_vehicle_brand(params=None) -> str:
+  return current_vehicle_settings_context(params)[0]
 
 
 def read_settings_file(path: str) -> Dict[str, Any]:
@@ -93,7 +99,7 @@ def group_index(settings: Dict[str, Any]) -> Tuple[Dict[str, list], Dict[str, Di
       "group": g,
       "egroup": egroup,
       "cgroup": cgroup,
-      "count": sum(1 for item in items if not item.get("detail_parent")),
+      "count": sum(1 for item in items if not item.get("detail_parent") and not item.get("search_only")),
     })
 
   return groups, by_name, groups_list
@@ -162,7 +168,7 @@ def build_menu_categories(data: Dict[str, Any], by_name: Dict[str, Dict[str, Any
         1
         for section in sections
         for name in section["items"]
-        if not by_name[name].get("detail_parent")
+        if not by_name[name].get("detail_parent") and not by_name[name].get("search_only")
       )
       groups_out.append({**_label(grp), "id": grp.get("id"), "count": count, "sections": sections})
     cats.append({**_label(cat), "id": cat.get("id"), "groups": groups_out})
@@ -174,6 +180,8 @@ def filter_settings_catalog_for_brand(
   groups_list: List[Dict[str, Any]],
   categories: List[Dict[str, Any]] | None,
   brand: str,
+  *,
+  ray_pedal_control: bool = False,
 ) -> tuple[Dict[str, list], List[Dict[str, Any]], List[Dict[str, Any]] | None, set[str]]:
   """Return a catalog view with brand-restricted settings removed.
 
@@ -191,6 +199,8 @@ def filter_settings_catalog_for_brand(
       for hidden_brand in item.get("hidden_brands", [])
     }
   }
+  if normalized_brand == "hyundai" and ray_pedal_control:
+    hidden_names.difference_update(("LongTuningKpV", "LongTuningKiV", "LongTuningKf"))
   if not hidden_names:
     return dict(groups), list(groups_list), categories, set()
 
@@ -204,12 +214,18 @@ def filter_settings_catalog_for_brand(
     for item in items
     if item.get("detail_parent")
   }
+  search_only_names = {
+    str(item.get("name"))
+    for items in filtered_groups.values()
+    for item in items
+    if item.get("search_only")
+  }
   filtered_groups_list = [
     {
       **group,
       "count": sum(
         1 for item in filtered_groups.get(group.get("group"), [])
-        if not item.get("detail_parent")
+        if not item.get("detail_parent") and not item.get("search_only")
       ),
     }
     for group in groups_list
@@ -230,7 +246,7 @@ def filter_settings_catalog_for_brand(
           1
           for section in visible_sections
           for name in section["items"]
-          if name not in detail_names
+          if name not in detail_names and name not in search_only_names
         )
         if group["count"]:
           visible_groups.append(group)

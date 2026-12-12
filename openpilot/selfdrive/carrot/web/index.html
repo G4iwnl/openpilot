@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html class="notranslate" translate="no">
 <head>
   <script id="carrotAssetManifest" type="application/json"></script>
@@ -11,9 +11,9 @@
        /support-terminal-assets/ and non-JS/CSS files such as images. -->
   <meta charset="utf-8" />
   <meta name="google" content="notranslate" />
-  <!-- Let keyboard-heavy pages follow the visible content viewport instead of
-       manually stacking keyboard offsets on top of the terminal/dialog layout. -->
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <!-- Keep CSS layout breakpoints stable when the keyboard opens. viewport.js
+       follows visualViewport for available height and keyboard-aware controls. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual" />
   <title>g4Pilot</title>
   <link rel="icon" type="image/png" href="/assets/img_chffr_wheel.png?v=g4-2026-01" />
   <script>
@@ -148,7 +148,6 @@
 </head>
 
 <body class="notranslate" translate="no">
-
   <div class="wrap swipe-container" id="swipeContainer">
     <!-- ════════════ CAR SELECT ════════════ -->
     <div id="pageCar" class="page page--bounded" hidden style="display:none;">
@@ -197,7 +196,10 @@
               </svg>
               <span id="settingFabResetDefaultsLabel">설정 초기화</span>
             </button>
-            <button id="btnSettingFabSearch" class="setting-fab-action" type="button" role="menuitem">
+            <!-- Retired overlay-search entry point: hidden until the page's
+                 SETTING_OVERLAY_SEARCH_ENABLED flag re-enables it. The inline
+                 "설정 찾기" field is the active search. -->
+            <button id="btnSettingFabSearch" class="setting-fab-action" type="button" role="menuitem" hidden>
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                 <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16a6.47 6.47 0 0 0 4.23-1.57l.27.28v.79L19 20.49 20.49 19zM9.5 14A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14"/>
               </svg>
@@ -238,12 +240,13 @@
           <!-- g4Pilot Groups -->
           <div id="carrotTabContent">
             <form id="settingInlineSearch" class="setting-inline-search" role="search">
-              <label id="settingInlineSearchLabel" for="settingInlineSearchInput">설정 찾기</label>
               <div class="setting-inline-search__field">
-                <input id="settingInlineSearchInput" type="search" placeholder="예: 감속, TF" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-describedby="settingInlineSearchHint" />
+                <svg class="setting-inline-search__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16a6.47 6.47 0 0 0 4.23-1.57l.27.28v.79L19 20.49 20.49 19zM9.5 14A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14"/>
+                </svg>
+                <input id="settingInlineSearchInput" type="search" placeholder="예: 감속, TF" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-label="설정 찾기" />
                 <button id="settingInlineSearchClear" type="button" aria-label="검색어 지우기" hidden>×</button>
               </div>
-              <div id="settingInlineSearchHint" class="setting-inline-search__hint">이름·설명·분류로 검색 · 최대 20개</div>
               <output id="settingInlineSearchStatus" class="setting-inline-search__status" aria-live="polite"></output>
             </form>
             <div id="groupList"></div>
@@ -292,30 +295,42 @@
       </div>
 
       <div class="tools-scroll-stack">
-        <section id="egpuModelCard" class="egpu-model-card" hidden aria-live="polite">
-          <div class="egpu-model-card__icon" aria-hidden="true">HB</div>
-          <div class="egpu-model-card__body">
-            <div class="egpu-model-card__heading">
-              <strong id="egpuModelTitle">eGPU big model</strong>
-              <span id="egpuModelState" class="egpu-model-card__state">Checking</span>
-            </div>
-            <p id="egpuModelDetail" class="egpu-model-card__detail"></p>
-            <div id="egpuModelProgress" class="egpu-model-card__progress" hidden>
-              <div class="egpu-model-card__track"><span id="egpuModelProgressBar"></span></div>
-            </div>
-            <div class="egpu-model-card__footer">
-              <span id="egpuModelAmount" class="egpu-model-card__amount"></span>
-              <button id="btnEgpuCompileRestart" class="btn egpu-model-card__action" type="button" hidden>Restart &amp; compile</button>
-            </div>
+        <section id="externalModelLibrary" class="model-library" hidden></section>
+        <dialog id="modelLibraryDialog" class="model-library-dialog" aria-labelledby="modelLibraryTitle">
+          <div class="model-library-dialog__heading">
+            <h2 id="modelLibraryTitle"></h2>
+            <button id="btnCloseModelLibrary" class="btn" type="button"></button>
           </div>
-        </section>
+          <div id="modelLibraryEditor"></div>
+          <section id="egpuModelCard" class="egpu-model-card" hidden aria-live="polite">
+            <div class="egpu-model-card__icon" aria-hidden="true">HB</div>
+            <div class="egpu-model-card__body">
+              <div class="egpu-model-card__heading">
+                <strong id="egpuModelTitle">eGPU big model</strong>
+                <span id="egpuModelState" class="egpu-model-card__state">Checking</span>
+              </div>
+              <p id="egpuModelDetail" class="egpu-model-card__detail"></p>
+              <p id="egpuModelRecovery" class="egpu-model-card__detail" hidden></p>
+              <div id="egpuModelProgress" class="egpu-model-card__progress" hidden>
+                <div class="egpu-model-card__track"><span id="egpuModelProgressBar"></span></div>
+              </div>
+              <div class="egpu-model-card__footer">
+                <span id="egpuModelAmount" class="egpu-model-card__amount"></span>
+                <a id="egpuModelDiagnostics" class="btn egpu-model-card__action" href="/api/egpu/model/diagnostics" download hidden>Download diagnostics</a>
+                <button id="btnEgpuCompileRestart" class="btn egpu-model-card__action" type="button" hidden>Restart &amp; compile</button>
+              </div>
+            </div>
+          </section>
+        </dialog>
 
         <div id="toolsPrimaryActions" class="tools-primary-actions ui-action-grid ui-action-grid--quick mb-md" role="group" aria-label="Tools shortcuts">
+          <a class="btn" href="/navigation" target="_blank" rel="noopener">Nav Map / 지도 검색</a>
           <button id="btnToolsCarSelect" class="btn" type="button">Car Select</button>
           <button id="btnToolsLanguage" class="btn" type="button" aria-haspopup="dialog">Language</button>
           <button id="btnToolsWebSettings" class="btn" type="button">Web Settings</button>
           <button id="btnDeviceInfo" class="btn" type="button">Info</button>
           <button id="btnToolsBluetooth" class="btn" type="button" aria-haspopup="dialog">Bluetooth</button>
+          <button id="btnToolsAssistant" class="btn" type="button" aria-haspopup="dialog"><span aria-hidden="true">&#9881;</span> <span id="toolsAssistantLabel">ChatGPT 설정 도우미</span></button>
         </div>
 
         <div class="section tools-group is-open" data-tools-group="git">
@@ -347,6 +362,7 @@
           </button>
           <div id="toolsGroupBodySystem" class="tools-group__body">
             <div class="tools-group__bodyInner ui-action-grid">
+              <button id="btnRecordToggle" class="btn" type="button" aria-label="Record">Record</button>
               <button id="btnDeviceLang" class="btn" hidden style="display:none;">Device Lang</button>
               <button id="btnResetCalib" class="btn btn--danger">Reset Calib</button>
               <button id="btnSendTmuxLog" class="btn">capture tmux</button>
@@ -723,7 +739,7 @@
             </section>
           </div>
         </aside>
-        <div class="carrot-stage__controls" role="group" aria-label="Sound, HUD, display and recording controls">
+        <div class="carrot-stage__controls" role="group" aria-label="Sound, HUD and display controls">
           <label id="carrotReplayHudControl" class="carrot-stage__controlBtn carrot-stage__controlBtn--hud carrot-replay-controls__hudToggle" for="carrotReplayHudToggle" hidden>
             <input id="carrotReplayHudToggle" type="checkbox">
             <span id="carrotReplayHudToggleLabel">HUD</span>
@@ -731,7 +747,6 @@
           <button id="btnWebSound" class="carrot-stage__controlBtn carrot-stage__controlBtn--sound" type="button" aria-label="Web sound">Sound</button>
           <button id="btnCarrotReplaySpeed" class="carrot-stage__controlBtn carrot-stage__controlBtn--replay-speed" type="button" aria-label="Replay speed" hidden>1×</button>
           <button id="btnDisplayModeCycle" class="carrot-stage__controlBtn carrot-stage__controlBtn--display" type="button" aria-label="Display mode">Normal</button>
-          <button id="btnRecordToggle" class="carrot-stage__controlBtn carrot-stage__controlBtn--record" type="button" aria-label="Record">Record</button>
         </div>
         </div>
         <div id="carrotNaviDivider" class="carrot-navi-divider" data-drive-workspace-divider role="separator" aria-orientation="vertical" aria-label="Resize Carrot Navi" aria-valuemin="30" aria-valuemax="70" aria-valuenow="70" tabindex="0" hidden>
@@ -853,7 +868,6 @@
     <button id="btnHome" class="nav-btn active">
       <span id="navHomeStatusBadges" class="nav-status-badges" aria-hidden="true">
         <span id="navRecordStatusBadge" class="nav-status-badge nav-status-badge--record" hidden>REC</span>
-        <span id="navYouTubeStatusBadge" class="nav-status-badge nav-status-badge--live" hidden>LIVE</span>
       </span>
       <span class="nav-icon">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
@@ -964,7 +978,6 @@
   <script src="/js/shared/ui/media_transport.js"></script>
   <script src="/js/shared/ui/navigation.js"></script>
   <script src="/js/pages/car.js"></script>
-  <script src="/js/pages/setting_youtube_live.js"></script>
   <script src="/js/pages/setting_mapbox_tokens.js"></script>
   <script src="/js/shared/ui/nav_status_badges.js"></script>
   <script src="/js/pages/setting.js"></script>
@@ -988,7 +1001,7 @@
   <script src="/js/realtime/mini_hud_mode.js"></script>
   <script src="/js/realtime/mini_hud.js"></script>
   <script src="/js/realtime/vision_state.js"></script>
-  <script src="/js/realtime/vision_compact.js?v=026"></script>
+  <script src="/js/realtime/vision_compact.js?v=027"></script>
   <script src="/js/realtime/vision_rtc.js"></script>
   <script src="/js/realtime/vision_raw.js"></script>
   <script src="/js/realtime/app_realtime.js"></script>

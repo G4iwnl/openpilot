@@ -4,6 +4,18 @@ msgstr ""
 "Language: ko\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "BRAKE! Tesla CAN Red Light"
+msgstr "제동하세요! Tesla CAN 빨간불"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Stopping Distance May Be Insufficient"
+msgstr "정지 거리가 부족할 수 있습니다"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Tesla CAN Traffic Signal Lost or Inconsistent"
+msgstr "Tesla CAN 신호등 정보 끊김 또는 불일치"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid " Steering torque response calibration is complete."
 msgstr " 스티어링 토크 응답 보정이 완료되었습니다."
@@ -359,7 +371,7 @@ msgstr "속도를 mph 대신 km/h로 표시합니다."
 
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Distraction Level Too High"
-msgstr "방해 수준이 너무높습니다"
+msgstr "운전자 주의 부족으로 사용 제한"
 
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Donate logs to Twilsonco to get it added!"
@@ -1492,3 +1504,66 @@ msgstr "감지"
 #: openpilot/selfdrive/ui/mici/onroad/vision_renderer.py
 msgid "NO DETECTION"
 msgstr "미감지"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Error: Enable CameraSCC"
+msgstr "CAN 오류: CameraSCC 설정을 켜 주세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC detected on camera bus"
+msgstr "카메라 버스에서 SCC 신호가 감지되었습니다"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Reboot to Apply Update"
+msgstr "업데이트 적용을 위해 재부팅하세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Park safely before rebooting your device"
+msgstr "안전한 곳에 주차한 뒤 재부팅하세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Driver camera unavailable"
+msgstr "운전자 카메라 사용 불가"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Monitoring driver controls"
+msgstr "버튼·페달·핸들 조작으로 감시 중"
+
+#: openpilot/selfdrive/ui/impact_dashcam.py
+msgid "Impact suspected"
+msgstr "충격 의심 감지"
+
+#: openpilot/selfdrive/ui/impact_dashcam.py
+msgid "Dashcam mode: reboot in {seconds}s"
+msgstr "Dashcam 모드: {seconds}초 후 재부팅"
+
+#: openpilot/selfdrive/ui/impact_dashcam.py
+msgid "Touch anywhere to cancel"
+msgstr "화면 어디든 터치하면 취소"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Rebooting into Dashcam Mode"
+msgstr "Dashcam 모드로 재부팅 중"
+
+#: openpilot/selfdrive/ui/impact_dashcam.py
+msgid "openpilot disabled"
+msgstr "openpilot 사용 꺼짐"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Controller Fault"
+msgstr "CAN 제어기 오류"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "CAN Controller Fault: Check Connections"
+msgstr "CAN 제어기 오류: 연결 상태를 확인하세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Front Safety System Fault"
+msgstr "전방 안전 시스템 오류"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Front Safety System Fault: Check Vehicle"
+msgstr "전방 안전 시스템 오류: 차량을 점검하세요"
+
+msgid "comma Connect is disabled"
+msgstr "comma Connect가 꺼져 있습니다"
