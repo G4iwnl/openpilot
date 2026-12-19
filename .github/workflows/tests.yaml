@@ -116,6 +116,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: true
+      # uv 0.14 rejects the capnpc-c++ entry point in the locked capnproto wheel.
+      - name: Install the compatible release builder
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/build-tools" uv==0.13.17
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
       - run: ./tools/op.sh setup
       - name: Build openpilot
         run: scons
@@ -196,6 +201,8 @@ jobs:
           opendbc_repo/opendbc/car/hyundai/tests/test_canfd_tbt_variant.py
           opendbc_repo/opendbc/car/hyundai/tests/test_navi_stub.py
           opendbc_repo/opendbc/car/hyundai/tests/test_navi_profile_4b8.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_genesis_gv80_pe.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_vehicle_gps.py
           opendbc_repo/opendbc/car/hyundai/tests/test_blink_hold.py
           opendbc_repo/opendbc/car/hyundai/tests/test_blinker_stalks.py
           opendbc_repo/opendbc/car/hyundai/tests/test_ccnc_cluster.py

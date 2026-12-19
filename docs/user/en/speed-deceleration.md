@@ -338,7 +338,9 @@ In mode 2, route-turn speed enters only when turn distance is roughly between -5
 
 ### `MapTurnSpeedFactor`
 
-Navigation-polyline turn speeds preview the distance traveled in about five seconds at the current speed. The lowest limit between the current point and that position is retained, so a long curve cannot consume this extra margin and a faster point beyond the exit cannot release the current curve early. Short valid routes limit the preview; actual braking is not guaranteed to begin exactly five seconds earlier. This fixed lead applies only to the route-turn candidate, not camera, bump or stock CAN curve calculations. There is no separate time setting.
+Route-turn braking uses the remaining distance and the difference between current and target speed. Large speed reductions allow up to two extra seconds beyond the original two seconds. This extra lead tapers near the bend to keep the low-speed hold from extending upstream. The allowance drops to zero at the target speed. It no longer copies a low speed from a fixed five-second lookahead, and there is no separate time setting. This calculation applies only to route-turn candidates, not camera, bump or stock CAN curve calculations.
+
+Compact sharp turns also use a shorter geometry window to avoid flattening them into broad curves. For route turns, holding the accelerator overrides the limit; releasing it resumes the current route ceiling. Road-limit, camera and bump pedal-override policies remain unchanged.
 
 Small isolated kinks are checked against heading changes over a wider section to reduce excessive slowing. Sustained curves, S-bends and U-turns are distinguished separately; this cannot identify every map error. Braking uses the remaining distance to the curve and `AutoNaviSpeedDecelRate`, with a speed-dependent forward horizon bounded to 300–800 m.
 
@@ -383,6 +385,19 @@ This uses the model's predicted path end and future speed changes, together with
 > While decelerating, mode `1` still has a branch that can cancel the stop plan after a green decision. It cannot be interpreted as “never use any departure judgment.”
 
 Detection is disabled or limited in high-speed driving mode (`MyDrivingMode=4`), above roughly 20 degrees of steering angle, when the model lacks stop-path confidence, during selected strong-deceleration conditions, or when a lead is ahead of the stop target.
+
+<a id="model-v-signal-decel"></a>
+
+### Model Speed Deceleration Assist (Trial) `ModelVSignalDecel`
+
+**For closed-course trials on any vehicle with openpilot longitudinal control.** Stock cruise alone and passive mode do not support this feature. Valid forward signal tracking and camera calibration are required. Existing Tesla traffic stop control and its warnings take priority. Under Driving → Speed & Decel → Traffic Light, select Signal Assistance Mode 2 and traffic light detection 1 or 2, then enable the separate switch. It defaults to off and remembers your choice across drives and restarts. It cannot detect the boundary of a closed course, so switch it off before entering public roads. Backups and profiles exclude this switch.
+
+- In D with normal ACC at 25 to under 82 km/h, a forward red light, a bend and predicted slowing must coincide for at least 0.5 seconds. Relative to its current speed estimate, the model must predict a drop of at least 4 km/h at three seconds and 8 km/h at five seconds.
+- A bend requires a predicted path endpoint at least 5 m off center or an absolute yaw rate above 1.5 degrees per second. The trial cannot start on a straight approach. A steering angle of 50 degrees or more in either direction or a lead within 50 m prevents assistance.
+- The acceleration cap moves toward −0.5 m/s² at 0.25 m/s² per second. The extra reduction is limited to 0.5 m/s² below the original target. Stronger braking, the cruise setting and stop or departure decisions are preserved.
+- Assistance ends after at most three seconds, or earlier on pedal input, turn indication, lost red evidence, conflicting green or normal red-light preparation. A green observation at least ten seconds after release is required before a new red approach can qualify.
+
+A red light for another lane can trigger unwanted slowing, or the system may miss a light. Normal control may accelerate again after release. Brake whenever needed without waiting for assistance.
 
 ### `TrafficStopDistanceAdjust`
 

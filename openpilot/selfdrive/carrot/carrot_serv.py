@@ -162,6 +162,9 @@ def atc_city_turn_speed(angle_deg, turn_speed, road_speed, approach_kph):
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
 
 
+_NOT_READ = object()
+
+
 class CarrotServ:
   def __init__(self):
     self.params = Params()
@@ -323,7 +326,25 @@ class CarrotServ:
     # 规则：main_ko -> 韩语；main_zh-CHS -> 中文；其他 -> 英文
     self.lang = "en"
 
+    self._params_stamp = None
+    self._params_refresh_at = 0.
     self.update_params()
+
+  def _refresh_params(self):
+    # Params replaces files by rename. Watch the directory, including removals
+    # and prefix changes, and periodically catch any in-place edits as well.
+    try:
+      directory = os.stat(self.params.get_param_path())
+    except (AttributeError, OSError):
+      self._params_stamp = None
+      self.update_params()
+      return
+    stamp = (directory.st_dev, directory.st_ino, directory.st_mtime_ns)
+    now = time.monotonic()
+    if stamp != self._params_stamp or now >= self._params_refresh_at:
+      self.update_params()
+      self._params_stamp = stamp
+      self._params_refresh_at = now + 0.5
 
   def update_params(self):
     self.autoNaviSpeedBumpSpeed = float(self.params.get_int("AutoNaviSpeedBumpSpeed"))
@@ -797,6 +818,16 @@ class CarrotServ:
       elif not self.school_zone_suppressed:
         self.school_zone_gas_override_started_at = None
       if override_active:
+        return self.gas_override_speed, "gas"
+      return desired_speed, source
+
+    if source == "route":
+      # A route contains successive bends, not one dismissible speed event.
+      # Honour the pedal while held, then resume the current spatial ceiling.
+      self.gas_override_speed = v_ego_kph if CS.gasPressed and not CS.brakePressed and CS.vEgo >= 0.1 else 0
+      self.gas_pressed_state = CS.gasPressed
+      self.source_last = source
+      if desired_speed < self.gas_override_speed:
         return self.gas_override_speed, "gas"
       return desired_speed, source
 
@@ -1342,7 +1373,16 @@ class CarrotServ:
     if not next_changed:
       self.xDistToTurnNext = old_next_dist
 
-  def _update_carrot_navi(self, sm):
+  def read_carrot_navi(self, sm):
+    # A live message can span many 20 Hz ticks. Only reuse the decoded
+    # snapshot while its source is valid, never just because a route ID matches.
+    if not sm.alive['carrotNavi'] or not sm.valid['carrotNavi']:
+      return None
+    if not sm.updated['carrotNavi']:
+      return self.carrot_navi_control
+    return parse_carrot_navi_control(sm['carrotNavi'])
+
+  def _update_carrot_navi(self, sm, navi=_NOT_READ):
     service_active = sm.alive['carrotNavi'] and sm.valid['carrotNavi']
     if service_active and not sm.updated['carrotNavi']:
       if self.carrot_navi_active and self.carrot_navi_has_control:
@@ -1350,7 +1390,8 @@ class CarrotServ:
         self.active_sdi_count = self.active_sdi_count_max
       return self.carrot_navi_active and self.carrot_navi_has_control
 
-    navi = parse_carrot_navi_control(sm['carrotNavi']) if service_active else None
+    if navi is _NOT_READ:
+      navi = self.read_carrot_navi(sm)
     was_active = self.carrot_navi_active
     self.carrot_navi_active = navi is not None
     if navi is None:
@@ -1911,11 +1952,14 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType = xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *, carrot_navi=_NOT_READ):
 
     self.debugText = ""
-    self.update_params()
-    carrot_navi_active = self._update_carrot_navi(sm)
+    self._refresh_params()
+    if carrot_navi is _NOT_READ:
+      carrot_navi_active = self._update_carrot_navi(sm)
+    else:
+      carrot_navi_active = self._update_carrot_navi(sm, carrot_navi)
     if sm.alive['carState'] and sm.alive['selfdriveState']:
       CS = sm['carState']
       v_ego = CS.vEgo

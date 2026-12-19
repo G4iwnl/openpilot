@@ -38,10 +38,10 @@ def test_only_reviewed_models_selectable(store, key):
 
 
 def test_official_inputs_and_retired_legacy_alias():
-  assert set(C.available()) == {'n16', 'flip-flop', 'light-speed', 'light-speed-2'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'light-speed', 'light-speed-2', 'springbock'}
   assert C.catalog()['md-v3']['retired']
   assert C.noo('n16')
-  assert not C.noo('md-v3') and not C.noo('flip-flop') and not C.noo('light-speed') and not C.noo('light-speed-2')
+  assert not any(C.noo(key) for key in C.catalog() if key != 'n16')
   assert C.model_spec('md-v3') == C.model_spec('flip-flop')
   assert C.catalog()['md-v3']['egpu']['sha256'] != C.catalog()['flip-flop']['egpu']['sha256']
   sys.path.insert(0, str(C.ROOT / 'third_party/jetlink'))
@@ -51,10 +51,13 @@ def test_official_inputs_and_retired_legacy_alias():
   for key in C.catalog():
     spec = ModelSpec.from_dict(C.model_spec(key))
     assert validate_model_spec(spec) is spec
-    assert model_name(spec) == ('N16 Nav (96244b1f)' if key == 'n16' else 'Light speed 2 (ea2f516f)' if key == 'light-speed-2' else 'Light speed (f22b8b34)' if key == 'light-speed' else 'Flip Flop (1365126a)')
+    names = {'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbock (96459b27)',
+             'light-speed-2': 'Light speed 2 (ea2f516f)', 'light-speed': 'Light speed (f22b8b34)',
+             'flip-flop': 'Flip Flop (1365126a)', 'md-v3': 'Flip Flop (1365126a)'}
+    assert model_name(spec) == names[key]
   from openpilot.selfdrive.modeld.generic_model_runtime import model_metadata
 
-  for key, fixture in [('md-v3', 'md_v3_metadata.json'), ('flip-flop', 'flip_flop_metadata.json'), ('light-speed', 'light_speed_metadata.json'), ('light-speed-2', 'light_speed_2_metadata.json')]:
+  for key, fixture in [('md-v3', 'md_v3_metadata.json'), ('flip-flop', 'flip_flop_metadata.json'), ('light-speed', 'light_speed_metadata.json'), ('light-speed-2', 'light_speed_2_metadata.json'), ('springbock', 'springbock_metadata.json')]:
     raw = json.loads((C.ROOT / 'openpilot/selfdrive/modeld/tests/fixtures' / fixture).read_text())
     checkpoint, slices, states, count = model_metadata(raw)
     expected = C.model_spec(key)
@@ -170,7 +173,7 @@ def test_catalog_releases_are_signed_and_match_exact_onnx_contracts():
     assert release['model']['size'] == C.model_spec(key)['nbytes']
 
 
-@pytest.mark.parametrize('model', ['flip-flop', 'light-speed', 'light-speed-2'])
+@pytest.mark.parametrize('model', ['flip-flop', 'light-speed', 'light-speed-2', 'springbock'])
 def test_fresh_runtime_import_uses_same_model_for_both_backends(store, model):
   import os
   import subprocess
@@ -256,3 +259,32 @@ def test_retired_alias_never_deletes_available_flip_onnx(store, monkeypatch):
   wire.Client({wire.CAPABILITY: True})._exchange(client)
   assert sent[-1][2] == {'delete': []}
   assert C.read_json(store / 'jetson-delete.json')['models'] == []
+
+
+@pytest.mark.parametrize('mode', [0, 1, 2, 3])
+def test_parallax_signed_boot_selection(store, monkeypatch, mode):
+  from openpilot.common import jetson_model as jet
+  from update_host import validate_manifest, verify_signature
+  from pathlib import Path
+  original = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda path: path.as_posix() == '/TICI' or original(path))
+  setting = [mode]
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(
+    Params=lambda: SimpleNamespace(get_int=lambda key: setting[0] if key == 'CarrotCruiseMode' else 0)))
+  assert C.freeze_boot() == 'n16'
+  assert C.parallax_profile() is None
+  C.select('springbock')
+  monkeypatch.setattr(C, 'boot_id', lambda: 'spring')
+  C.freeze_boot()
+  setting[0] = 0 if mode in (1, 2) else 2
+  C.freeze_boot()
+  pin = jet.selected_release(store / 'host_release.json', required=True)
+  validate_manifest(pin)
+  verify_signature(pin)
+  assert pin['model']['sha256'] == jet.read_spec()['sha256']
+  assert pin['model']['size'] == jet.read_spec()['nbytes']
+  assert (C.parallax_profile() is not None) == (mode in (1, 2))
+  assert pin == C.read_json(C.DIRECTORY / ('parallax-release.json' if mode in (1, 2) else 'springbock-release.json'))
+  monkeypatch.setattr(C, 'boot_id', lambda: 'next')
+  C.freeze_boot()
+  assert (C.parallax_profile() is not None) == (setting[0] == 2)

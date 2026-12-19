@@ -1,0 +1,176 @@
+"""Parallax Personal v3.9. The v3.8.1 recipe with more manual drives in the personal fine-tune (roundabouts, tight turns,
+highway). Wide fleet 20h head, seed 43, 250 ms wheel target, curvature output for low speed, lane-change-only inputs,
+traffic-side input. The motion-token plan in the training rows is Big's plan of the same frame, as the car feeds it. A plan
+branch trained on the head's detached last latent predicts the driver's path for the UI."""
+from functools import lru_cache
+import hashlib
+import io
+from pathlib import Path
+
+import numpy as np
+
+WEIGHTS = Path(__file__).with_name("parallax_v2.npz")
+SHA256 = "5dd532e086f768729ef13bec64e483c72a3287d0cc63330abe5b1b43bfea7ea7"
+SIGNATURE = "8f285332a4fcce5e9e910ea1dc740033ec5bd7042dea9394522c755192f639ae"
+SEEDS = (43,)
+OUTPUTS = ("accel", "yawrate", "lateral", "side", "dv", "heading")
+INPUTS = ("x", "valid", "sig", "summary", "grid", "older", "available", "cells", "history")
+SHAPES = ((4, 40), (4,), (4, 5), (64,), (32, 512), (6, 72), (6,), (8, 128, 36), (8,))
+PLAN_CHANNELS = ("x", "y", "speed", "accel", "heading")
+
+
+@lru_cache(maxsize=1)
+def weights():
+  payload = WEIGHTS.read_bytes()
+  if hashlib.sha256(payload).hexdigest() != SHA256:
+    raise ValueError("Parallax v2 weights failed SHA-256 verification")
+  with np.load(io.BytesIO(payload), allow_pickle=False) as z:
+    p = dict(z)
+  if (p.pop("identity").tobytes().hex() != SIGNATURE or int(p.pop("step")) != 950
+      or tuple(p.pop("seeds")) != SEEDS or not np.array_equal(p["scale"], [1, 5, 1, 2, 2, 10])):
+    raise ValueError("Unexpected Parallax model identity")
+  for value in p.values():
+    if value.dtype != np.float32 or not np.isfinite(value).all():
+      raise ValueError("Invalid Parallax parameter")
+    value.flags.writeable = False
+  return p
+
+
+def _softmax(x):
+  y = np.exp(x - x.max(axis=-1, keepdims=True))
+  return y / y.sum(axis=-1, keepdims=True)
+
+
+def _silu(x):
+  with np.errstate(over="ignore"):
+    return x / (1. + np.exp(-x))
+
+
+def _inputs(args):
+  result = []
+  for name, value, shape in zip(INPUTS, args, SHAPES, strict=True):
+    x = np.asarray(value)
+    if x.shape == (1, *shape):
+      x = x[0]
+    if x.shape != shape:
+      raise ValueError(f"Expected one {name} tensor of shape {shape}, got {x.shape}")
+    if name in ("valid", "available", "history"):
+      if x.dtype != np.bool_:
+        raise ValueError(f"Expected boolean {name}")
+    else:
+      if x.dtype.kind != "f":
+        raise ValueError(f"Expected floating point {name}")
+      x = np.asarray(x, dtype=np.float32)
+      if not np.isfinite(x).all():
+        raise ValueError(f"Nonfinite {name}")
+    result.append(x)
+  if not result[1][0] or not result[-1][0]:
+    raise ValueError("Current motion and visual slots are required")
+  return result
+
+
+class Head:
+  """One observation per call. The leading dimension inside the network indexes ensemble seeds.
+
+  seeds: which of SEEDS to run and average. This bundle contains only seed 43."""
+  def __init__(self, seeds=SEEDS):
+    p = weights()
+    idx = [SEEDS.index(seed) for seed in seeds]
+    self.n = len(idx)
+    self.scale = p["scale"]
+    self.params = p = {k: v[idx] if k != "scale" and v.ndim and v.shape[0] == len(SEEDS) else v for k, v in p.items()}
+    self.linear = {k[:-7]: (v.transpose(0, 2, 1), p.get(k[:-7]+".bias")) for k, v in p.items()
+                   if k.endswith(".weight") and v.ndim == 3}
+    self.has_plan = "plan_head.1" in self.linear
+    self.plan = None
+
+  def _fc(self, name, x):
+    w, b = self.linear[name]
+    y = x @ w
+    if b is not None:
+      y += b[:, None, :]
+    return y
+
+  def _norm(self, name, x):
+    y = x - x.mean(-1, keepdims=True)
+    y /= np.sqrt((y * y).mean(-1, keepdims=True) + 1.e-5)
+    return y * self.params[name+".weight"][:, None, :] + self.params[name+".bias"][:, None, :]
+
+  def _recent(self, prefix, x, valid, heads):
+    z = self._fc(prefix+".embed", x) + self.params[prefix+".position"][:, 0]
+    qkv = self._fc(prefix+".qkv", self._norm(prefix+".norm", z))
+    q, k, v = qkv.reshape(self.n, 4, 3, heads, -1).transpose(2, 0, 3, 1, 4)
+    score = (q[:, :, :1] @ k.swapaxes(-1, -2)) / np.float32(k.shape[-1]**.5)
+    score[..., ~valid] = -np.inf
+    prior = (_softmax(score) @ v).reshape(self.n, 1, -1)
+    return z[:, :1] + self._fc(prefix+".mix", prior)
+
+  def _decode(self, motion, signal):
+    fc = self._fc
+    pair = np.concatenate((motion, signal), axis=-1)
+    intent = signal + fc("intent.2", _silu(fc("intent.0", pair)))
+    features = np.concatenate((motion, intent), axis=-1)
+    result = []
+    for i in ("0", "1"):
+      branch = fc("branch."+i+".2", _silu(fc("branch."+i+".0", features)))
+      result.append(fc("read."+i, motion + branch))
+    return features, np.concatenate(result, axis=-1)
+
+  def _raw(self, x, valid, sig, summary, grid, older, available, cells, history):
+    fc = self._fc
+    motion = self._recent("motion", x, valid, 3) + .18 * fc("summary.1", summary[None])
+    signal = self._recent("signal", sig, valid, 2)
+    request = self._norm("request.0", np.concatenate((motion, signal), axis=-1))
+    ask = _silu(fc("request.1", request))
+    content = fc("content", ask).reshape(self.n, 2, 512)
+    attention = (content @ grid.T) / np.float32(512.**.5)
+    image_scores = attention + fc("position", ask).reshape(self.n, 2, 32)
+    image = fc("gridout", fc("spatial.1", _softmax(image_scores) @ grid).reshape(self.n, 1, 32))
+
+    # An extra null key has zero logit and value, including when all remote slots are masked.
+    score = np.zeros((self.n, 1, 7), dtype=np.float32)
+    score[..., :6] = (ask @ fc("memoryk", older).swapaxes(-1, -2)) / 4.
+    score[..., :6][..., ~available] = -np.inf
+    remote = fc("memoryout", _softmax(score)[..., :6] @ fc("memoryv", older))
+
+    root = motion + .12 * image + .10 * remote
+    features, out = self._decode(root, signal)
+    spatial = cells.reshape(1024, 36)
+    missing = ~history
+    for _ in range(2):
+      query = _silu(fc("query.1", self._norm("query.0", features))) + fc("path", out)
+      rays = fc("look", query).reshape(self.n, 2, 36)
+      scores = (rays @ spatial.T) / 6.
+      scores.reshape(self.n, 2, 8, 128)[:, :, missing, :] = -np.inf
+      view = (_softmax(scores) @ spatial).reshape(self.n, 1, 72)
+      features, out = self._decode(root + .15 * fc("mix.1", view), signal)
+    if not np.isfinite(out).all():
+      raise ValueError("Nonfinite Parallax forecast")
+    if self.has_plan:
+      self.plan = fc("plan_head.3", _silu(fc("plan_head.1", self._norm("plan_head.0", features))))[:, 0].mean(axis=0)
+    return out[:, 0]
+
+  def predict(self, x, valid, sig, summary, grid, older, available, cells, history):
+    """Return float32 [m/s², °/s, 2 x °/m, m, m/s, °].
+
+    Yaw is the wheel-equivalent rate at 250 ms and column 2 the curvature of the same wheel target. Other near targets cover
+    0.5 s, far targets 2 s."""
+    values = _inputs((x, valid, sig, summary, grid, older, available, cells, history))
+    self.plan = None
+    return self._raw(*values).mean(axis=0) * self.scale
+
+  def path(self, speed):
+    """The last predict() call's plan of the driver's path, or None without plan weights.
+
+    Returns float32 [horizons, 6]: time (s), then x forward (m), y right (m), speed (m/s), accel (m/s²), heading right (°)
+    of the rear axle, in the car frame at the input time. speed is the measured speed given to the context."""
+    if self.plan is None:
+      return None
+    p = self.params
+    horizons = p["plan_horizons"]
+    out = (self.plan * p["plan_std"] + p["plan_mean"]).reshape(len(horizons), len(PLAN_CHANNELS))
+    out[:, 0] += speed * horizons
+    out[:, 2] += speed
+    if not np.isfinite(out).all():
+      raise ValueError("Nonfinite Parallax plan")
+    return np.column_stack((horizons, out)).astype(np.float32)

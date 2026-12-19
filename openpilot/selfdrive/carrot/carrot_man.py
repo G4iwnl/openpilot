@@ -36,10 +36,9 @@ from openpilot.common.egpu_diagnostics import append_report
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 from openpilot.selfdrive.carrot.route_speed import (
-  RouteGeometry, backward_route_speed, route_horizon, route_turn_speed_preview,
+  RouteGeometry, route_horizon, route_turn_speed_preview,
 )
 from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed
-from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.server.services.web_settings import read_web_settings
 from openpilot.selfdrive.carrot.web_upload import (
   api_url,
@@ -354,8 +353,7 @@ class CarrotMan:
         self.sm.update(0)
         if self.sm.updated['navRouteNavd']:
           self.route_source.mapbox = route_coordinates(self.sm['navRouteNavd'].coordinates) if self.sm.valid['navRouteNavd'] else ()
-        carrot_navi_service_active = self.sm.alive['carrotNavi'] and self.sm.valid['carrotNavi']
-        carrot_navi = parse_carrot_navi_control(self.sm['carrotNavi']) if carrot_navi_service_active else None
+        carrot_navi = self.carrot_serv.read_carrot_navi(self.sm)
         self._select_navigation_route(carrot_navi)
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""
@@ -364,7 +362,8 @@ class CarrotMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service)
+        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                     self.gps_location_service, carrot_navi=carrot_navi)
 
         now = time.monotonic()
         if now >= next_broadcast_time:
@@ -479,8 +478,11 @@ class CarrotMan:
     v_ego = self.sm['carState'].vEgo
     deceleration = self.carrot_serv.autoNaviSpeedDecelRate
     points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), self.carrot_serv.nRoadLimitSpeed)
-    profile = backward_route_speed(speeds, 10., deceleration)
-    out_speed = route_turn_speed_preview(profile, 10., v_ego)
+    # Plan against the same physical targets that update_navi will select.
+    # Apply the user's factor/floor before braking, not to the braking slope.
+    factor = max(.01, self.carrot_serv.mapTurnSpeedFactor)
+    targets = np.maximum(speeds * factor, self.carrot_serv.autoCurveSpeedLowerLimit)
+    out_speed = route_turn_speed_preview(targets, 10., v_ego, deceleration) / factor
 
     # Keep the existing display coordinate convention and 300 m display horizon.
     heading = math.radians(self.carrot_serv.bearing)
