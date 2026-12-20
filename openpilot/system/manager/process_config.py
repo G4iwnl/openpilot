@@ -96,6 +96,11 @@ def enable_xiaoge_data(started, params, CP: car.CarParams) -> bool:
   # Manager additionally waits for this onroad session's healthy startup.
   return started and params.get_bool("ShareData")
 
+def enable_obd_ble(started, params, CP: car.CarParams) -> bool:
+  # OBD is on while a dongle is picked on the Carrot Web Bluetooth page (ObdBleAddress); "unused"/Delete clears it.
+  # Onroad only: offroad stops obdd, which releases the BLE dongle for the phone app.
+  return started and bool(params.get("ObdBleAddress"))
+
 def cluster_hud_active(params: Params) -> bool:
   try:
     return params.get_int("ClusterHud") == 1
@@ -167,7 +172,9 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.carrot.radar.radard_dpath", only_onroad),
   PythonProcess("radarcan", "openpilot.selfdrive.carrot.radar.radarcan", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
-  PythonProcess("modem", "openpilot.system.hardware.tici.modem", always_run, enabled=TICI and HARDWARE.get_device_type() != "tici"),
+  # One PPP owner. AGNOS 20.8 runs the modem daemon as a system service.
+  PythonProcess("modem", "openpilot.system.hardware.tici.modem", always_run,
+                enabled=TICI and HARDWARE.get_device_type() != "tici" and not os.path.isfile("/usr/lib/systemd/system/modem.service")),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", enable_updated, enabled=not PC),
   #PythonProcess("uploader", "openpilot.system.loggerd.uploader", enable_connect),
@@ -196,6 +203,8 @@ procs = [
   # Starts after onroad readiness, when manager already has live IPC mappings.
   # Launch a fresh interpreter instead of forking that running manager state.
   PythonProcess("xiaoge_data", "openpilot.selfdrive.carrot.xiaoge_data", enable_xiaoge_data, spawn=True),
+  # BLE ELM327 OBD dongle -> obdData (display/logging only). Can start mid-drive, so a fresh interpreter like xiaoge_data.
+  PythonProcess("obdd", "openpilot.selfdrive.carrot.obd.obdd", enable_obd_ble, enabled=TICI, spawn=True),
 
   # C3x lite has no speaker; mirror alerts to the GPIO buzzer instead.
   PythonProcess("beep", "openpilot.selfdrive.controls.beep", c3x_lite, enabled=TICI),

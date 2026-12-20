@@ -18,6 +18,13 @@ SLOTS_S = np.array([3., 8., 20.])
 SLOTS_M = np.array([15., 40., 80.])
 TTL = 300.
 RATE = 20
+SIDE_PAST = 10  # the older side strip, frames before the slot frame (training: strips.PAST)
+SIDE_REUSE = 4  # frames: a slot frame without tokens reads the newest tokens up to 0.2 s older
+SIDE_KEEP = 24  # frames of strips kept: the source frame lags the newest by 3 frames, plus SIDE_PAST and a bridge
+# history slots: only frames 4k back from the source frame, and a frame may serve several slots (training holds 5 Hz frames)
+SLOT_STRIDE = 4
+SLOT_REUSE = True
+MEMORY_PHASE = 2
 
 
 @lru_cache(maxsize=1)
@@ -41,11 +48,12 @@ class History:
     self.distance = 0.
     self.tick = -1
 
-  def update(self, speed, summary):
+  def update(self, speed, summary, frame_id):
     self.tick += 1
     self.now = self.tick / RATE
     self.station = self.distance
-    if self.tick % 4 == 0:
+    # keep every 4th camera frame by frame ID, as the training taps (5 Hz), also after a restart
+    if frame_id % 4 == MEMORY_PHASE:
       self.rows.append((self.now, self.station, self.tick + 1 >= 136, project(summary)))
     while self.rows and self.now - self.rows[0][0] > 20.215 and (
         self.now - self.rows[0][0] > TTL or self.station - self.rows[0][1] > 88.):
@@ -86,7 +94,7 @@ class Context:
   def reset(self):
     self.last_frame_id = self.timestamp_ns = None
     self.history = History()
-    self.snap = PoseBank(max_age=TTL)
+    self.snap = PoseBank(max_age=TTL, stride=SLOT_STRIDE, reuse=SLOT_REUSE)
     self.frames = {}
     self.views = deque(maxlen=4)
     self.motion = deque(maxlen=27)
@@ -95,6 +103,15 @@ class Context:
     self.lamp_distance = self.previous_speed = 0.
     self.source_frame = self.source_timestamp_ns = None
     self.last_inputs = None
+    # side view: the strips of the recent frames, the tokens of each source frame and the frame ID of each tick, by frame ID
+    self.strips = {}
+    self.side_tokens = {}
+    self.tick_frame = {}
+    self.side_inputs = None
+    # driver camera: the resized frames of the recent frames and the tokens of each source frame, by frame ID
+    self.driver = {}
+    self.dcam_tokens = {}
+    self.dcam_inputs = None
 
   def _observe(self, v, k, left, right, lanes, poly):
     side = int(right) - int(left)
@@ -129,8 +146,59 @@ class Context:
     visual = (grid - s['grid_mean']) / s['grid_std']
     older, available = self.history.context()
     cells = cells_from_slots([self.frames[int(j)] for j in idx], delta)
+    # side view: the tokens of each slot's frame (None where that frame has none) and the slot poses, for heads with a side view
+    self.side_inputs = ([self.slot_tokens(self.tick_frame.get(int(j), -1)) for j in idx], np.asarray(delta, np.float64))
+    self.dcam_inputs = [self.dcam_tokens.get(self.tick_frame.get(int(j), -1)) for j in idx]
     base = (x[:, MOTION], np.ones(4, bool), lamps, project(summary), visual, older, available)
     return tuple(np.ascontiguousarray(v[None]) for v in base) + (cells, mask[None])
+
+  def add_strips(self, frame_id, strips):
+    """Store the side strips [2 sides, 80, 80] of one camera frame (modeld, every frame)."""
+    self.strips[int(frame_id)] = strips
+    for old in [f for f in self.strips if f < int(frame_id) - SIDE_KEEP]:
+      del self.strips[old]
+
+  def side_pair(self, frame_id):
+    """[2 times (the frame, 10 frames before), 2 sides, 80, 80] as in training, or None when the frame's strips are missing.
+    The older strip repeats the newer one when it is missing (training does the same at a segment start)."""
+    now = self.strips.get(int(frame_id))
+    if now is None:
+      return None
+    return np.stack([now, self.strips.get(int(frame_id) - SIDE_PAST, now)])
+
+  def slot_tokens(self, frame_id):
+    """The tokens of a slot's frame. A frame whose encode was skipped (late or failed) takes the tokens of the newest frame up to
+    SIDE_REUSE frames before it, so one late frame does not read as a dark side view; None (black strips) only without any."""
+    for f in range(int(frame_id), int(frame_id) - SIDE_REUSE - 1, -1):
+      if f in self.side_tokens:
+        return self.side_tokens[f]
+    return None
+
+  def add_side_tokens(self, frame_id, tokens):
+    """Keep the tokens of one frame for as long as its tick can be a history slot."""
+    self.side_tokens[int(frame_id)] = tokens
+    oldest = min(self.tick_frame.values()) if self.tick_frame else int(frame_id)
+    for old in [f for f in self.side_tokens if f < oldest - SIDE_KEEP]:
+      del self.side_tokens[old]
+
+  def add_driver(self, frame_id, frame):
+    """Store one resized driver-camera frame [96, 160] (modeld, every frame it receives)."""
+    self.driver[int(frame_id)] = frame
+    for old in [f for f in self.driver if f < int(frame_id) - SIDE_KEEP]:
+      del self.driver[old]
+
+  def driver_pair(self, frame_id):
+    """[2 times (the frame, 10 frames before), 96, 160], or None without that frame; the older repeats it when missing."""
+    now = self.driver.get(int(frame_id))
+    if now is None:
+      return None
+    return np.stack([now, self.driver.get(int(frame_id) - SIDE_PAST, now)])
+
+  def add_dcam_tokens(self, frame_id, tokens):
+    self.dcam_tokens[int(frame_id)] = tokens
+    oldest = min(self.tick_frame.values()) if self.tick_frame else int(frame_id)
+    for old in [f for f in self.dcam_tokens if f < oldest - SIDE_KEEP]:
+      del self.dcam_tokens[old]
 
   def discontinuous(self, frame_id, timestamp_ns):
     if type(frame_id) is bool or type(timestamp_ns) is bool or not isinstance(frame_id, (int, np.integer)) or not isinstance(timestamp_ns, (int, np.integer)):
@@ -185,12 +253,14 @@ class Context:
 
   def _advance(self, frame_id, timestamp_ns, v, k, left, right, lines, poly, grid, summary, stage, prefix):
     self.last_frame_id, self.timestamp_ns = frame_id, timestamp_ns
-    self.history.update(v, summary)
+    self.history.update(v, summary, frame_id)
     i = self.history.tick
     item = self.snap.step(i, i / RATE, max(0., v), v * k, decision_t=(i + 3) / RATE)
     # store each frame's frame-only cell data once, instead of rebuilding it for every history slot each step
     self.frames[i] = prepare_slot(stage.astype(np.float32), from_grid(grid))
     self.frames.pop(i - int(TTL * RATE) - 6, None)
+    self.tick_frame[i] = frame_id
+    self.tick_frame.pop(i - int(TTL * RATE) - 6, None)
     self.views.append((frame_id, timestamp_ns, grid, summary, item))
     if prefix:
       return None
